@@ -63,11 +63,13 @@ RUN mkdir -p /opt/strata-models && \
     if [ -n "$PRELOAD_FAMILY" ] && [ -n "$PRELOAD_MODEL" ]; then \
       echo "Preloading Strata catalog model: $PRELOAD_FAMILY / $PRELOAD_MODEL" && \
       HOME=/tmp/preload-home \
+      STRATA_CONTROL_INSTALL=1 \
       STRATA_INSTALL_DIR=/tmp/preload-install \
       XDG_STATE_HOME=/tmp/preload-state \
       XDG_CONFIG_HOME=/tmp/preload-config \
       STRATA_DATA_DIR=/opt/strata-models \
       STRATA_ALLOW_NO_ENGINE=1 \
+      PYTHONPATH=/opt/strata/terminal \
       /opt/strata/terminal/python/bin/python3 /opt/salad-control/control_plane/strata_bridge.py \
         --terminal-dir /opt/strata/terminal \
         download-catalog \

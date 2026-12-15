@@ -637,7 +637,13 @@ class StrataManager:
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-                env=self.config.strata_env({"STRATA_ALLOW_NO_ENGINE": "1"}),
+                env=self.config.strata_env(
+                    {
+                        "STRATA_CONTROL_INSTALL": "1",
+                        "STRATA_ALLOW_NO_ENGINE": "1",
+                        "PYTHONPATH": str(self.config.strata_terminal_dir),
+                    }
+                ),
                 start_new_session=True,
             )
             job.process = proc

@@ -110,8 +110,23 @@ def cmd_catalog(args: argparse.Namespace) -> int:
 
 def cmd_download_catalog(args: argparse.Namespace) -> int:
     """Invoke Strata setup.py in --no-start mode to download and prepare a catalog model."""
-    terminal_dir = Path(args.terminal_dir)
+    terminal_dir = Path(args.terminal_dir).resolve()
+    data_dir = Path(args.data_dir).resolve()
     _setup_sys_path(terminal_dir)
+
+    # Setup.py must run in Strata Control mode (STRATA_CONTROL_INSTALL=1) so it uses the
+    # bundled site-packages (/opt/strata/terminal/python intentionally omits pip), writes run
+    # configs under STRATA_INSTALL_DIR, and resolves prebuilt engines from /opt/strata/components.
+    if os.environ.get("STRATA_CONTROL_INSTALL") != "0":
+        os.environ["STRATA_CONTROL_INSTALL"] = "1"
+    if not os.environ.get("STRATA_INSTALL_DIR"):
+        install_dir = data_dir.parent / "install"
+        install_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["STRATA_INSTALL_DIR"] = str(install_dir)
+    os.environ["PYTHONNOUSERSITE"] = "1"
+    for env_key in ("PYTHONHOME", "VIRTUAL_ENV"):
+        os.environ.pop(env_key, None)
+    os.environ["PYTHONPATH"] = str(terminal_dir)
 
     if args.allow_no_engine:
         os.environ["STRATA_ALLOW_NO_ENGINE"] = "1"
@@ -124,7 +139,7 @@ def cmd_download_catalog(args: argparse.Namespace) -> int:
         "--model",
         args.model,
         "--data-dir",
-        args.data_dir,
+        str(data_dir),
         "--yes",
         "--no-start",
         "--no-browser",

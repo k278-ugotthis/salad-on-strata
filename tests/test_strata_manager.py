@@ -152,17 +152,25 @@ def test_strata_bridge_download_catalog_uses_sys_argv(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import argparse
+    import os
     from control_plane import strata_bridge
 
     tdir = tmp_path / "terminal"
     tdir.mkdir(parents=True)
-    captured: dict[str, list[str]] = {}
+    captured: dict[str, object] = {}
     (tdir / "setup.py").write_text("# stub", encoding="utf-8")
+
+    monkeypatch.delenv("STRATA_CONTROL_INSTALL", raising=False)
+    monkeypatch.delenv("STRATA_INSTALL_DIR", raising=False)
 
     class FakeSetup:
         @staticmethod
         def main() -> int:  # strictly 0 positional args like Strata setup.py
             captured["argv"] = list(sys.argv)
+            captured["control"] = os.environ.get("STRATA_CONTROL_INSTALL") or ""
+            captured["install_dir"] = os.environ.get("STRATA_INSTALL_DIR") or ""
+            captured["pythonpath"] = os.environ.get("PYTHONPATH") or ""
+            captured["nousersite"] = os.environ.get("PYTHONNOUSERSITE") or ""
             return 0
 
     monkeypatch.setitem(sys.modules, "setup", FakeSetup)
@@ -195,4 +203,9 @@ def test_strata_bridge_download_catalog_uses_sys_argv(
     assert "--vision" in argv and "yes" in argv
     assert "--drafter" not in argv
     assert "--mtp" not in argv
+    assert captured["control"] == "1"
+    assert captured["install_dir"] == str((tmp_path / "install").resolve())
+    assert captured["pythonpath"] == str(tdir.resolve())
+    assert captured["nousersite"] == "1"
+
 
