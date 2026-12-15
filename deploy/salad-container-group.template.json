@@ -1,0 +1,77 @@
+{
+  "name": "strata-web-setup",
+  "display_name": "Strata Web Setup & Inference",
+  "container": {
+    "image": "ghcr.io/k278-ugotthis/salad-on-strata:latest-cuda-all",
+    "image_caching": true,
+    "resources": {
+      "cpu": 8,
+      "memory": 32768,
+      "gpu_classes": [],
+      "storage_amount": 161061273600,
+      "shm_size": 2048
+    },
+    "priority": "medium",
+    "environment_variables": {
+      "PORT": "8080",
+      "ROOT_MODE": "setup",
+      "SETUP_AUTH": "true",
+      "SETUP_PASSWORD": "CHANGE_ME_SETUP_PASSWORD",
+      "REQUIRE_INFERENCE_FOR_READY": "false",
+      "AUTO_START": "false",
+      "STRATA_ALLOWED_HOSTS": "*",
+      "HF_HUB_ENABLE_HF_TRANSFER": "1"
+    }
+  },
+  "autostart_policy": true,
+  "restart_policy": "always",
+  "replicas": 1,
+  "networking": {
+    "protocol": "http",
+    "port": 8080,
+    "auth": false,
+    "load_balancer": "least_number_of_connections",
+    "client_request_timeout": 100000,
+    "server_response_timeout": 100000,
+    "single_connection_limit": false
+  },
+  "startup_probe": {
+    "http": {
+      "path": "/live",
+      "port": 8080,
+      "scheme": "http",
+      "headers": []
+    },
+    "initial_delay_seconds": 5,
+    "period_seconds": 5,
+    "timeout_seconds": 5,
+    "success_threshold": 1,
+    "failure_threshold": 24
+  },
+  "liveness_probe": {
+    "http": {
+      "path": "/live",
+      "port": 8080,
+      "scheme": "http",
+      "headers": []
+    },
+    "initial_delay_seconds": 15,
+    "period_seconds": 15,
+    "timeout_seconds": 5,
+    "success_threshold": 1,
+    "failure_threshold": 5
+  },
+  "readiness_probe": {
+    "http": {
+      "path": "/ready",
+      "port": 8080,
+      "scheme": "http",
+      "headers": []
+    },
+    "initial_delay_seconds": 5,
+    "period_seconds": 5,
+    "timeout_seconds": 5,
+    "success_threshold": 1,
+    "failure_threshold": 3
+  }
+}

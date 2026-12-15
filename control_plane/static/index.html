@@ -1,0 +1,474 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SaladCloud × Strata Setup &amp; Control Plane</title>
+  <link rel="stylesheet" href="/setup/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span>SaladCloud &times; Strata</span>
+      <span class="brand-badge">Web Setup &amp; API</span>
+      <span class="pill" id="top-status-pill" data-state="stopped">
+        <span class="dot"></span>
+        <span id="top-status-text">Checking...</span>
+      </span>
+    </div>
+    <div class="top-stats" id="top-hw-pills">
+      <span class="pill muted">Detecting GPU / RAM / Disk...</span>
+    </div>
+    <div class="top-actions">
+      <button class="btn btn-warn btn-sm" id="btn-top-unload" title="Soft-unload VRAM inside Strata without killing server process">Unload VRAM</button>
+      <button class="btn btn-danger btn-sm" id="btn-top-stop" title="Stop running model and free VRAM, RAM, and processes">Stop &amp; Free VRAM</button>
+      <a class="btn btn-sm" href="/chat" target="_blank" rel="noopener">Strata Chat UI</a>
+      <button class="btn btn-sm" id="btn-refresh-all">Refresh</button>
+      <button class="btn btn-sm" id="btn-logout" hidden>Logout</button>
+    </div>
+  </header>
+
+  <nav class="nav-tabs" role="tablist">
+    <button class="tab-btn active" data-tab="setup">1. Hardware &amp; Models</button>
+    <button class="tab-btn" data-tab="storage">2. Downloads &amp; Storage Cleanup</button>
+    <button class="tab-btn" data-tab="api">3. API Key &amp; Clients</button>
+    <button class="tab-btn" data-tab="monitor">4. Live Metrics &amp; Logs</button>
+    <button class="tab-btn" data-tab="playground">5. API Playground</button>
+  </nav>
+
+  <main class="container">
+    <!-- ==================== TAB 1: HARDWARE & MODELS ==================== -->
+    <section class="tab-panel active" id="tab-setup">
+      <div class="grid grid-4" id="hw-cards" style="margin-bottom: 16px;">
+        <div class="card"><div class="card-title">Loading node hardware...</div></div>
+      </div>
+
+      <div class="split-layout">
+        <!-- Left: Model Catalog -->
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Strata Model Catalog (<span id="catalog-count">0</span>)</h2>
+            <div class="toolbar">
+              <label class="check small" title="Simulate GPU VRAM / RAM for fit planning even before deploying to a GPU node">
+                <input type="checkbox" id="sim-toggle"> Preview Fit On:
+              </label>
+              <select id="sim-profile" style="width: auto;" disabled>
+                <option value="24,64">24GB VRAM / 64GB RAM (RTX 4090)</option>
+                <option value="32,64">32GB VRAM / 64GB RAM (RTX 5090)</option>
+                <option value="48,96">48GB VRAM / 96GB RAM (L40S / A6000)</option>
+                <option value="80,128">80GB VRAM / 128GB RAM (A100 / H100)</option>
+              </select>
+              <button class="btn btn-sm" id="btn-refresh-catalog">Reload Catalog</button>
+            </div>
+          </div>
+
+          <div class="toolbar">
+            <input class="input" id="catalog-search" placeholder="Search family, model, quant (e.g. qwen4, Balanced, qwen36, IQ3, coding)..." style="flex:1; min-width: 220px;">
+            <div class="chip-row" id="catalog-filters">
+              <button class="chip active" data-filter="all">All</button>
+              <button class="chip" data-filter="fits">Fits</button>
+              <button class="chip" data-filter="tight">Tight</button>
+              <button class="chip" data-filter="slower">Slower/Spill</button>
+              <button class="chip" data-filter="installed">Installed</button>
+              <button class="chip" data-filter="images">Vision</button>
+            </div>
+          </div>
+
+          <div class="table-wrap" style="max-height: 620px; overflow-y: auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Model</th>
+                  <th>Fit</th>
+                  <th>VRAM / RAM</th>
+                  <th>Disk DL</th>
+                  <th>Features</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="catalog-tbody">
+                <tr><td colspan="6" class="muted">Loading Strata catalog...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Right: Configurator & Lifecycle -->
+        <div class="card" id="launch-panel">
+          <div class="card-header">
+            <h2 class="card-title">Model Config &amp; Launch Controls</h2>
+            <select id="preset-picker" style="width: auto; max-width: 190px;">
+              <option value="">-- Load Saved Preset --</option>
+            </select>
+          </div>
+
+          <div class="grid grid-2" style="grid-template-columns: 1fr 1fr; gap: 10px;">
+            <label class="field">Family (`--family`)
+              <input class="input" id="cfg-family" placeholder="e.g. qwen4-35b-a3b">
+            </label>
+            <label class="field">Model Variant (`--model`)
+              <input class="input" id="cfg-model" placeholder="e.g. Compact / Balanced">
+            </label>
+          </div>
+
+          <div class="grid grid-2" style="grid-template-columns: 1fr 1fr; gap: 10px;">
+            <label class="field">Or Custom Local Path (`--model-path`)
+              <input class="input" id="cfg-model-path" placeholder="/data/Strata-data/models/custom/...">
+            </label>
+            <label class="field">Custom Label (`--custom-label`)
+              <input class="input" id="cfg-custom-label" placeholder="Optional custom alias">
+            </label>
+          </div>
+
+          <div class="grid grid-3" style="grid-template-columns: repeat(3, 1fr); gap: 10px;">
+            <label class="field">Context (`--context`)
+              <input class="input" id="cfg-context" list="context-options" placeholder="e.g. 64k, 128k, 256k">
+              <datalist id="context-options">
+                <option value="32k"><option value="64k"><option value="128k"><option value="256k">
+              </datalist>
+            </label>
+            <label class="field">KV Cache (`--kv`)
+              <select id="cfg-kv">
+                <option value="">Default (int8 / auto)</option>
+                <option value="int8">int8</option>
+                <option value="q4_0">q4_0 (half RAM/VRAM)</option>
+                <option value="k8v4">k8v4 (hybrid)</option>
+                <option value="fp8">fp8</option>
+                <option value="k8v8">k8v8</option>
+                <option value="fp16">fp16</option>
+              </select>
+            </label>
+            <label class="field">Parallel Slots (`--parallel`)
+              <input class="input" id="cfg-parallel" type="number" min="1" max="64" placeholder="Auto">
+            </label>
+          </div>
+
+          <div class="grid grid-3" style="grid-template-columns: repeat(3, 1fr); gap: 10px;">
+            <label class="field">Vision (`--vision`)
+              <select id="cfg-vision">
+                <option value="">Auto / Model Default</option>
+                <option value="on">on (auto GPU/CPU)</option>
+                <option value="gpu">gpu (encoder on VRAM)</option>
+                <option value="cpu">cpu (save VRAM)</option>
+                <option value="off">off (text only)</option>
+              </select>
+            </label>
+            <label class="field">Tune Mode (`--tune`)
+              <select id="cfg-tune">
+                <option value="skip">skip (fast boot)</option>
+                <option value="quick">quick</option>
+                <option value="thorough">thorough</option>
+              </select>
+            </label>
+            <label class="field">GPUs (`--gpu`)
+              <input class="input" id="cfg-gpu" placeholder="Auto or 0 / 0,1">
+            </label>
+          </div>
+
+          <details class="adv">
+            <summary>Advanced Strata Parameters (Drafting, Effort, Loop, PLE, Tier, STRATA_SET)</summary>
+            <div class="grid grid-3" style="grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px;">
+              <label class="field">Drafting (`--drafting`)
+                <select id="cfg-drafting">
+                  <option value="">Auto</option>
+                  <option value="auto">auto</option>
+                  <option value="mtp">mtp</option>
+                  <option value="dflash2">dflash2</option>
+                  <option value="dfly">dfly</option>
+                  <option value="off">off</option>
+                </select>
+              </label>
+              <label class="field">Draft Vocab (`--draft-vocab`)
+                <select id="cfg-draft-vocab">
+                  <option value="">Auto</option>
+                  <option value="en">en</option>
+                  <option value="cjk">cjk</option>
+                  <option value="latin">latin</option>
+                  <option value="fr">fr</option>
+                  <option value="cyrillic">cyrillic</option>
+                </select>
+              </label>
+              <label class="field">Effort (`--effort`)
+                <select id="cfg-effort">
+                  <option value="">Default (high)</option>
+                  <option value="off">off</option>
+                  <option value="low">low</option>
+                  <option value="high">high</option>
+                  <option value="xhigh">xhigh</option>
+                </select>
+              </label>
+              <label class="field">Loop (`--loop`, Qwen4)
+                <select id="cfg-loop">
+                  <option value="">Default</option>
+                  <option value="off">off</option>
+                  <option value="on">on</option>
+                </select>
+              </label>
+              <label class="field">PLE (`--ple`, Qwen4)
+                <select id="cfg-ple">
+                  <option value="">Auto</option>
+                  <option value="q4">q4 (11.5 GB)</option>
+                  <option value="q8">q8 (21.8 GB)</option>
+                  <option value="default">default</option>
+                  <option value="bf16">bf16</option>
+                </select>
+              </label>
+              <label class="field">Thinking (`--thinking`)
+                <select id="cfg-thinking">
+                  <option value="">Default</option>
+                  <option value="on">on</option>
+                  <option value="off">off</option>
+                </select>
+              </label>
+              <label class="field">Tier (`--tier`, Ling)
+                <select id="cfg-tier">
+                  <option value="">auto</option>
+                  <option value="A">A (all VRAM)</option>
+                  <option value="B">B (VRAM + RAM)</option>
+                  <option value="C">C (SSD spill)</option>
+                </select>
+              </label>
+              <label class="field">VRAM Budget GiB
+                <input class="input" id="cfg-vram-budget" type="number" step="0.5" placeholder="Auto">
+              </label>
+              <label class="field">RAM Budget GiB
+                <input class="input" id="cfg-ram-budget" type="number" step="0.5" placeholder="Auto">
+              </label>
+            </div>
+            <div class="toolbar" style="margin-top: 8px;">
+              <label class="check"><input type="checkbox" id="cfg-turbo"> --turbo</label>
+              <label class="check"><input type="checkbox" id="cfg-turbo-max"> --turbo-max</label>
+              <label class="check"><input type="checkbox" id="cfg-fast-kernels"> --fast-kernels</label>
+              <label class="check"><input type="checkbox" id="cfg-deterministic"> --deterministic</label>
+              <label class="check"><input type="checkbox" id="cfg-retune"> --retune</label>
+              <label class="check" title="Run Strata's scripted mock engine for API testing without a GPU">
+                <input type="checkbox" id="cfg-mock"> Test Mock Engine (No GPU)
+              </label>
+            </div>
+            <label class="field" style="margin-top: 8px;">Custom `--set KEY=VALUE` (one per line)
+              <textarea class="input mono" id="cfg-extra-sets" rows="2" placeholder="prefill=65536&#10;STRATA_PIN_BY_NEED=1"></textarea>
+            </label>
+          </details>
+
+          <div class="row-actions" style="margin-top: 4px;">
+            <button class="btn" id="btn-plan">Preview Plan (--plan)</button>
+            <button class="btn btn-primary" id="btn-dl-catalog">Download Model Only</button>
+            <button class="btn btn-success" id="btn-start-model">Start / Load Model</button>
+            <button class="btn btn-warn" id="btn-restart-model">Restart</button>
+            <button class="btn btn-danger" id="btn-stop-model">Stop &amp; Free Resources</button>
+          </div>
+
+          <div class="toolbar" style="margin-top: 4px;">
+            <input class="input" id="preset-save-name" placeholder="Preset name to save..." style="flex:1;">
+            <button class="btn btn-sm" id="btn-save-preset">Save Preset</button>
+          </div>
+
+          <div id="plan-output" class="code-block" style="display:none; max-height: 220px; overflow-y: auto;"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: DOWNLOADS & STORAGE CLEANUP ==================== -->
+    <section class="tab-panel" id="tab-storage">
+      <div class="grid grid-2" style="margin-bottom: 16px;">
+        <!-- Hugging Face Downloader -->
+        <div class="card">
+          <h3 class="card-title">Download from Hugging Face (`hf_hub` + `hf_transfer`)</h3>
+          <label class="field">Repository ID (`owner/repo`)
+            <input class="input" id="hf-repo" placeholder="e.g. unsloth/Qwen3.6-35B-A3B-GGUF">
+          </label>
+          <div class="grid grid-2" style="grid-template-columns: 1fr 1fr; gap: 8px;">
+            <label class="field">Specific Filename (optional)
+              <input class="input" id="hf-filename" placeholder="exact .gguf path inside repo">
+            </label>
+            <label class="field">Or Allow Patterns (comma-sep glob)
+              <input class="input" id="hf-patterns" placeholder="e.g. *Q4_K_M*.gguf, *mmproj*">
+            </label>
+          </div>
+          <div class="grid grid-2" style="grid-template-columns: 1fr 1fr; gap: 8px;">
+            <label class="field">Target Folder Name (under `/data/.../custom/`)
+              <input class="input" id="hf-target" placeholder="auto from repo name">
+            </label>
+            <label class="field">Hugging Face Token (optional, private/gated)
+              <input class="input" id="hf-token" type="password" placeholder="hf_...">
+            </label>
+          </div>
+          <button class="btn btn-primary" id="btn-hf-download">Start Hugging Face Download</button>
+        </div>
+
+        <!-- Direct URL / S3 / R2 Downloader -->
+        <div class="card">
+          <h3 class="card-title">Download from Direct URL / S3 / Cloudflare R2</h3>
+          <label class="field">Source URL (`https://...`, `s3://bucket/path`, `r2://bucket/path`)
+            <input class="input" id="url-source" placeholder="https://example.com/model-q4.gguf">
+          </label>
+          <label class="field">Target Folder Name
+            <input class="input" id="url-target" placeholder="auto from filename">
+          </label>
+          <label class="field">Optional S3/R2 Env Vars (`KEY=VALUE` per line)
+            <textarea class="input mono" id="url-env" rows="2" placeholder="RCLONE_CONFIG_S3_ACCESS_KEY_ID=...&#10;RCLONE_CONFIG_S3_SECRET_ACCESS_KEY=..."></textarea>
+          </label>
+          <button class="btn btn-primary" id="btn-url-download">Start URL / S3 Download</button>
+        </div>
+      </div>
+
+      <!-- Active & Recent Jobs -->
+      <div class="card" style="margin-bottom: 16px;">
+        <div class="card-header">
+          <h3 class="card-title">Download &amp; Preparation Jobs</h3>
+          <button class="btn btn-sm" id="btn-refresh-jobs">Refresh Jobs</button>
+        </div>
+        <div id="jobs-list" class="grid" style="gap: 10px;">
+          <div class="muted small">No download jobs yet.</div>
+        </div>
+      </div>
+
+      <!-- Installed Models + Cleanup / Resource Freeing -->
+      <div class="grid grid-2">
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">Installed &amp; Downloaded Models on Disk</h3>
+            <button class="btn btn-sm" id="btn-refresh-installed">Rescan Disk</button>
+          </div>
+          <div id="installed-list" class="grid" style="gap: 8px;">
+            <div class="muted small">Scanning `/data/Strata-data`...</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">Free Resources, Unload &amp; Disk Cleanup</h3>
+          </div>
+          <p class="muted small" style="margin:0;">
+            Stop active inference processes to immediately release GPU VRAM and cgroup RAM, cancel broken transfers, and purge temporary `.part` files, Hugging Face cache blobs, logs, or saved tuning benchmarks.
+          </p>
+          <div class="grid" style="gap: 6px;">
+            <label class="check"><input type="checkbox" class="cleanup-scope" value="partials" checked> Partial / incomplete downloads (`.part`, `.tmp`, `.download`)</label>
+            <label class="check"><input type="checkbox" class="cleanup-scope" value="hf_cache"> Hugging Face hub/xet download cache (`HF_HOME`)</label>
+            <label class="check"><input type="checkbox" class="cleanup-scope" value="logs" checked> Server &amp; runtime log files</label>
+            <label class="check"><input type="checkbox" class="cleanup-scope" value="tuning"> Saved Strata tuning &amp; time-skip caches</label>
+            <label class="check"><input type="checkbox" class="cleanup-scope" value="orphans" checked> Sweep orphaned Strata / engine child processes (`strata runtime cleanup`)</label>
+          </div>
+          <div class="row-actions" style="margin-top: 6px;">
+            <button class="btn btn-warn" id="btn-run-cleanup">Clean Selected Disk/Temp Caches</button>
+            <button class="btn btn-danger" id="btn-stop-and-clean">Full Release: Stop Model + Clean Temp &amp; Orphan PIDs</button>
+          </div>
+          <div id="cleanup-result" class="code-block" style="display:none;"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: API KEY & CLIENTS ==================== -->
+    <section class="tab-panel" id="tab-api">
+      <div class="grid grid-2">
+        <div class="card">
+          <h3 class="card-title">Inference API Key (`Authorization: Bearer` / `x-api-key`)</h3>
+          <p class="muted small" style="margin:0;">
+            Protects `/v1/*`, `/models`, `/completion`, `/metrics`, and `/load`/`/unload` exposed on port 8080 through your SaladCloud Container Gateway URL.
+          </p>
+          <label class="field">Current Key
+            <div class="toolbar">
+              <input class="input mono" id="api-key-input" type="password" style="flex:1;">
+              <button class="btn btn-sm" id="btn-toggle-key-vis">Show</button>
+              <button class="btn btn-sm" id="btn-copy-key">Copy</button>
+            </div>
+          </label>
+          <label class="check">
+            <input type="checkbox" id="api-key-restart" checked>
+            Restart running Strata server automatically when key changes
+          </label>
+          <div class="row-actions">
+            <button class="btn btn-primary" id="btn-save-api-key">Save Key</button>
+            <button class="btn btn-success" id="btn-gen-api-key">Generate Random Key</button>
+            <button class="btn btn-danger" id="btn-disable-api-key">Disable Key Auth</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3 class="card-title">Endpoints Summary</h3>
+          <div class="small muted">Base URL auto-detected from current browser origin:</div>
+          <div class="code-block" id="endpoints-summary"></div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top: 16px;">
+        <h3 class="card-title">Ready-to-Use Client Snippets (OpenAI / Anthropic / Claude Code / OpenCode)</h3>
+        <div class="grid grid-2">
+          <div>
+            <div class="small muted" style="margin-bottom:4px;">OpenAI Chat Completions (`curl`)</div>
+            <pre class="code-block" id="snip-openai-curl"></pre>
+          </div>
+          <div>
+            <div class="small muted" style="margin-bottom:4px;">Anthropic Messages API / Claude Code (`curl` &amp; env)</div>
+            <pre class="code-block" id="snip-anthropic-curl"></pre>
+          </div>
+          <div>
+            <div class="small muted" style="margin-bottom:4px;">Python OpenAI SDK</div>
+            <pre class="code-block" id="snip-python"></pre>
+          </div>
+          <div>
+            <div class="small muted" style="margin-bottom:4px;">OpenCode (`opencode.json`)</div>
+            <pre class="code-block" id="snip-opencode"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 4: LIVE METRICS & LOGS ==================== -->
+    <section class="tab-panel" id="tab-monitor">
+      <div class="grid grid-3" id="monitor-metrics-grid" style="margin-bottom: 16px;">
+        <div class="card"><div class="muted">Loading telemetry...</div></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">Live Control Plane &amp; Strata Logs (SSE)</h3>
+          <div class="toolbar">
+            <label class="check"><input type="checkbox" id="logs-autoscroll" checked> Auto-scroll</label>
+            <button class="btn btn-sm" id="btn-clear-logs-view">Clear View</button>
+          </div>
+        </div>
+        <div class="console" id="live-logs" style="max-height: 500px;">Connecting to log stream...</div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 5: API PLAYGROUND ==================== -->
+    <section class="tab-panel" id="tab-playground">
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">Live `/v1/chat/completions` Streaming Test Playground</h3>
+          <div class="toolbar">
+            <input class="input" id="chat-model-name" placeholder="model id (default: auto)" style="width:180px;">
+            <input class="input" id="chat-max-tokens" type="number" value="512" style="width:100px;" title="max_tokens">
+            <button class="btn btn-sm" id="btn-chat-clear">Clear Chat</button>
+          </div>
+        </div>
+        <div class="chat-box" id="chat-box"></div>
+        <div class="toolbar">
+          <textarea class="input" id="chat-input" rows="2" placeholder="Type a prompt to test streaming inference over your live API key..." style="flex:1;"></textarea>
+          <button class="btn btn-primary" id="btn-chat-send">Send</button>
+          <button class="btn btn-danger" id="btn-chat-abort" disabled>Stop Stream</button>
+        </div>
+        <div class="small muted" id="chat-metrics-line">Idle</div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Setup Password Auth Modal -->
+  <div class="modal-backdrop" id="auth-modal" hidden>
+    <form class="modal-card" id="auth-form">
+      <h2 class="card-title" style="font-size: 17px;">Web Setup Authentication</h2>
+      <p class="muted small" style="margin:0;">
+        Enter your `SETUP_PASSWORD` (if unset, check container stdout logs or `/data/state/setup-password`).
+      </p>
+      <input class="input" id="auth-password-input" type="password" placeholder="Setup password..." required autofocus>
+      <div class="small" id="auth-error" style="color: var(--danger); display:none;"></div>
+      <button class="btn btn-primary" type="submit">Unlock Setup Control Plane</button>
+    </form>
+  </div>
+
+  <div class="toast-stack" id="toast-stack"></div>
+
+  <script src="/setup/static/app.js"></script>
+</body>
+</html>
