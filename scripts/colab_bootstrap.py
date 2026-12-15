@@ -760,6 +760,107 @@ def launch_control_plane(
     }
 
 
+def _pid_alive(pid_path: Path) -> bool:
+    if not pid_path.is_file():
+        return False
+    try:
+        pid = int(pid_path.read_text(encoding="utf-8").strip())
+        if pid <= 1:
+            return False
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
+def _probe_health(port: int) -> dict[str, Any]:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=3.0) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception as exc:
+        return {"status": "unreachable", "error": str(exc)}
+
+
+def keep_alive_loop(
+    *,
+    port: int = 8080,
+    interval_sec: float = 30.0,
+    tunnel: str = "cloudflared",
+    auto_restart_tunnel: bool = True,
+    auto_restart_server: bool = False,
+    restart_kwargs: dict[str, Any] | None = None,
+    max_cycles: int | None = None,
+) -> None:
+    """Foreground keep-alive loop: monitors /health + GPU + auto-restarts Cloudflare tunnel if dropped."""
+    started_at = time.time()
+    cycle = 0
+    tunnel_url = ""
+    tunnel_file = Path("/tmp/strata-tunnel-url")
+    if tunnel_file.is_file():
+        tunnel_url = tunnel_file.read_text(encoding="utf-8", errors="replace").strip()
+
+    print(
+        f"[keep-alive] Running continuous watchdog (interval={interval_sec:.0f}s, "
+        f"tunnel={tunnel}, auto_restart_tunnel={auto_restart_tunnel}, auto_restart_server={auto_restart_server}). "
+        "Press Stop / Ctrl+C to end loop.",
+        flush=True,
+    )
+    try:
+        while max_cycles is None or cycle < max_cycles:
+            cycle += 1
+            health = _probe_health(port)
+
+            if health.get("status") == "unreachable" and auto_restart_server and restart_kwargs is not None:
+                print("[keep-alive] Control plane unreachable — restarting...", flush=True)
+                try:
+                    info = launch_control_plane(**restart_kwargs)
+                    if info.get("tunnel_url"):
+                        tunnel_url = str(info["tunnel_url"])
+                        print(f"[keep-alive] Server restored | Tunnel: {tunnel_url}/setup", flush=True)
+                except Exception as exc:
+                    print(f"[keep-alive] Server restart failed: {exc}", flush=True)
+
+            if tunnel == "cloudflared" and auto_restart_tunnel and not _pid_alive(Path("/tmp/cloudflared.pid")):
+                print("[keep-alive] Cloudflare tunnel process stopped — reconnecting...", flush=True)
+                try:
+                    _, new_url = start_cloudflared_tunnel(port)
+                    if new_url:
+                        tunnel_url = new_url
+                        print(
+                            f"[keep-alive] New Cloudflare Tunnel URL: {tunnel_url}/setup "
+                            f"(OpenAI: {tunnel_url}/v1)",
+                            flush=True,
+                        )
+                except Exception as exc:
+                    print(f"[keep-alive] Tunnel reconnect error: {exc}", flush=True)
+            elif tunnel_file.is_file():
+                tunnel_url = tunnel_file.read_text(encoding="utf-8", errors="replace").strip() or tunnel_url
+
+            gpu_note = "cpu"
+            gpu_info = detect_nvidia_gpu()
+            if gpu_info.get("available") and gpu_info.get("gpus"):
+                g0 = gpu_info["gpus"][0]
+                gpu_note = f"{g0.get('name', 'GPU')} {g0.get('vram_gb', '?')}GB"
+
+            elapsed_m = int((time.time() - started_at) // 60)
+            elapsed_s = int((time.time() - started_at) % 60)
+            loaded = health.get("loaded", False)
+            model_name = health.get("model") or ("none" if not loaded else "loaded")
+            ts = time.strftime("%H:%M:%S")
+            print(
+                f"[{ts} +{elapsed_m:02d}m{elapsed_s:02d}s] status={health.get('status', '?')} "
+                f"loaded={loaded} model={model_name} hw={gpu_note}"
+                + (f" tunnel={tunnel_url}" if tunnel_url else ""),
+                flush=True,
+            )
+
+            if max_cycles is not None and cycle >= max_cycles:
+                break
+            time.sleep(max(1.0, float(interval_sec)))
+    except KeyboardInterrupt:
+        print("\n[keep-alive] Stopped foreground loop (background services stay running).", flush=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Bootstrap Salad-on-Strata OCI image runtime for Google Colab / GPU hosts."
@@ -782,7 +883,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--preset", default=os.environ.get("PRESET_PROFILE", "auto"))
     parser.add_argument("--tunnel", default=os.environ.get("TUNNEL", "cloudflared"), choices=["cloudflared", "none"])
     parser.add_argument("--prepare-only", action="store_true", help="Only extract image layers & deps without launching daemon")
-    parser.add_argument("--foreground", action="store_true", help="Keep blocking while server runs")
+    parser.add_argument("--foreground", action="store_true", help="Run continuous keep-alive watchdog loop in foreground")
+    parser.add_argument("--keepalive-interval", type=float, default=30.0, help="Seconds between foreground keep-alive heartbeats")
     args = parser.parse_args(argv)
 
     if args.use_drive:
@@ -807,19 +909,20 @@ def main(argv: list[str] | None = None) -> int:
     if data_path is None and args.use_drive and Path("/content/drive/MyDrive").is_dir():
         data_path = Path("/content/drive/MyDrive/strata-data")
 
-    started = launch_control_plane(
-        port=args.port,
-        data_dir=data_path,
-        setup_auth=args.setup_auth or bool(args.setup_password),
-        setup_password=args.setup_password,
-        api_key=args.api_key,
-        auto_start=args.auto_start,
-        auto_preset=True,
-        preset_profile="" if args.preset == "auto" else args.preset,
-        tunnel=args.tunnel,
-        control_dir=Path(boot["control_dir"]),
-        strata_dir=Path(boot["strata_dir"]),
-    )
+    launch_kwargs = {
+        "port": args.port,
+        "data_dir": data_path,
+        "setup_auth": args.setup_auth or bool(args.setup_password),
+        "setup_password": args.setup_password,
+        "api_key": args.api_key,
+        "auto_start": args.auto_start,
+        "auto_preset": True,
+        "preset_profile": "" if args.preset == "auto" else args.preset,
+        "tunnel": args.tunnel,
+        "control_dir": Path(boot["control_dir"]),
+        "strata_dir": Path(boot["strata_dir"]),
+    }
+    started = launch_control_plane(**launch_kwargs)
     print("\n=== Salad-on-Strata Ready ===", flush=True)
     print(f"Web Setup (local) : {started['local_url']}", flush=True)
     if started.get("tunnel_url"):
@@ -831,11 +934,15 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Server Log        : {started['log_file']}", flush=True)
 
     if args.foreground:
-        try:
-            while True:
-                time.sleep(5)
-        except KeyboardInterrupt:
-            pass
+        launch_kwargs["api_key"] = started["api_key"]
+        keep_alive_loop(
+            port=args.port,
+            interval_sec=args.keepalive_interval,
+            tunnel=args.tunnel,
+            auto_restart_tunnel=True,
+            auto_restart_server=True,
+            restart_kwargs=launch_kwargs,
+        )
     return 0
 
 

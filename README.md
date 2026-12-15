@@ -137,11 +137,12 @@ Or run directly inside a Colab cell:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/k278-ugotthis/salad-on-strata/main/scripts/colab_bootstrap.py -o colab_bootstrap.py
-python3 colab_bootstrap.py --flavor auto --tunnel cloudflared
+python3 colab_bootstrap.py --flavor auto --tunnel cloudflared --foreground
 ```
 
 - Automatically selects `:latest-cuda12` for Colab T4 (`sm_75`), V100 (`sm_70`), A100 (`sm_80`), L4 (`sm_89`) or `:latest-cuda13` when newer drivers & `sm_89+` are present.
 - Opens Web Setup UI + `/v1` OpenAI + `/v1/messages` Anthropic endpoints over Colab port proxy iframe and optional Cloudflared Quick Tunnel.
+- Includes **Cell 6: Keep-Alive Watchdog** (`--foreground`) to keep Colab kernel execution active, log periodic GPU/model heartbeats, and automatically reconnect `cloudflared` or the control plane if either stops.
 
 ---
 

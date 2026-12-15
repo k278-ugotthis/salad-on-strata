@@ -278,6 +278,13 @@ def test_colab_bootstrap_tag_selection_and_oci_extract(tmp_path: Path) -> None:
     assert not (extract_root / "etc" / "passwd").exists()
     assert not (tmp_path / "evil.txt").exists()
 
+    # Keep-alive helper probes health and runs 1 heartbeat cycle cleanly
+    pid_file = tmp_path / "test.pid"
+    assert cb._pid_alive(pid_file) is False
+    pid_file.write_text("99999999", encoding="utf-8")
+    assert cb._pid_alive(pid_file) is False
+    cb.keep_alive_loop(port=59999, interval_sec=1.0, tunnel="none", auto_restart_tunnel=False, max_cycles=1)
+
 
 def test_colab_notebook_valid_structure_and_python_syntax() -> None:
     nb_path = Path(__file__).resolve().parents[1] / "colab" / "salad_on_strata_colab.ipynb"
