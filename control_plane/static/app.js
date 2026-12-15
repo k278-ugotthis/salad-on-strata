@@ -604,7 +604,8 @@
               </div>
               <div class="progress" style="margin:6px 0;"><div class="progress-fill ${j.status === "completed" ? "green" : ""}" style="width:${esc(j.percent)}%"></div></div>
               <div class="small muted">${esc(j.percent)}% &bull; ${esc(j.done_human)} / ${esc(j.total_human || "?")} ${j.speed_human ? `&bull; ${esc(j.speed_human)}` : ""} ${j.phase ? `&bull; ${esc(j.phase)}` : ""}</div>
-              ${j.error ? `<div class="small" style="color:var(--danger)">${esc(j.error)}</div>` : ""}
+              ${j.error ? `<div class="small" style="color:var(--danger); margin-top:4px;">${esc(j.error)}</div>` : ""}
+              ${(j.tail_logs || []).length ? `<details style="margin-top:6px;"><summary class="small muted" style="cursor:pointer;">Job Logs (${(j.tail_logs || []).length})</summary><pre class="console" style="max-height:150px; margin-top:4px;">${esc((j.tail_logs || []).join("\n"))}</pre></details>` : ""}
             </div>
           `;
         })

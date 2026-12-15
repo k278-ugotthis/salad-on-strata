@@ -136,6 +136,7 @@ class JobState:
             "finished_at": self.finished_at,
             "error": self.error,
             "scan_result": self.scan_result,
+            "tail_logs": list(self.logs)[-15:],
         }
         if include_logs:
             out["logs"] = list(self.logs)
@@ -545,10 +546,20 @@ class StrataManager:
 
         job_id = f"cat-{uuid.uuid4().hex[:8]}"
         title = f"{family + ' / ' if family else ''}{model}"
+        est_total = 0
+        if self._catalog_cache:
+            for row in self._catalog_cache.get("models") or []:
+                if str(row.get("family") or "") == family and str(row.get("model") or "") == model:
+                    dl_gb = float(row.get("download_gb") or 0)
+                    if dl_gb > 0:
+                        est_total = int(dl_gb * 1e9)
+                    break
+
         job = JobState(
             id=job_id,
             kind="catalog",
             title=title,
+            bytes_total=est_total,
             dest_dir=str(self.config.strata_data_dir),
             params=dict(params),
         )
@@ -594,6 +605,33 @@ class StrataManager:
             if val is not None and str(val).strip() != "":
                 cmd.extend([flag, str(val).strip()])
 
+        data_target = Path(params.get("data_dir") or self.config.strata_data_dir)
+        base_bytes, _ = _dir_bytes_and_files(data_target)
+        monitor_stop = asyncio.Event()
+
+        async def _poll_catalog_bytes() -> None:
+            last_bytes = base_bytes
+            last_ts = time.time()
+            while not monitor_stop.is_set():
+                cur_bytes, _ = _dir_bytes_and_files(data_target)
+                delta = max(0, cur_bytes - base_bytes)
+                now = time.time()
+                dt = max(0.1, now - last_ts)
+                if delta > job.bytes_done:
+                    job.bytes_done = delta
+                    job.speed_bps = max(0.0, (cur_bytes - last_bytes) / dt)
+                    if job.bytes_total > 0:
+                        job.percent = min(99.9, (delta / job.bytes_total) * 100.0)
+                        rem = max(0, job.bytes_total - delta)
+                        job.eta_s = (rem / job.speed_bps) if job.speed_bps > 1024 else None
+                last_bytes = cur_bytes
+                last_ts = now
+                try:
+                    await asyncio.wait_for(monitor_stop.wait(), timeout=1.2)
+                except asyncio.TimeoutError:
+                    pass
+
+        poller = asyncio.create_task(_poll_catalog_bytes())
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -618,6 +656,8 @@ class StrataManager:
                     except ValueError:
                         pass
             rc = await proc.wait()
+            monitor_stop.set()
+            await poller
             if job.status == "cancelled":
                 return
             if rc == 0:
@@ -627,25 +667,39 @@ class StrataManager:
                 self._catalog_cache = None  # invalidate installed status
             else:
                 job.status = "failed"
-                job.error = job.error or f"Download exited with code {rc}"
+                if not job.error:
+                    tail = [ln for ln in list(job.logs)[-6:] if not ln.startswith("{")]
+                    job.error = (" | ".join(tail[-2:])) if tail else f"Download exited with code {rc}"
         except asyncio.CancelledError:
+            monitor_stop.set()
+            await poller
             job.status = "cancelled"
         except Exception as exc:
+            monitor_stop.set()
+            await poller
             job.status = "failed"
             job.error = str(exc)
             job.add_log(f"ERROR: {exc}")
         finally:
+            monitor_stop.set()
             job.finished_at = time.time()
             job.process = None
 
     @staticmethod
     def _apply_download_event(job: JobState, ev: dict[str, Any]) -> None:
+        ev_type = str(ev.get("event") or "")
+        if ev_type == "step" and ev.get("title"):
+            job.phase = str(ev["title"])
+        elif ev_type == "error":
+            msg = str(ev.get("message") or ev.get("error") or "Strata setup error")
+            hint = str(ev.get("hint") or "").strip()
+            job.error = f"{msg} ({hint})" if hint else msg
         if "phase" in ev and ev["phase"]:
             job.phase = str(ev["phase"])
         if "step" in ev and ev["step"]:
             job.phase = str(ev["step"])
-        if "bytes_done" in ev or "downloaded" in ev:
-            done = int(ev.get("bytes_done") or ev.get("downloaded") or 0)
+        if any(k in ev for k in ("bytes_done", "downloaded", "done")):
+            done = int(ev.get("bytes_done") or ev.get("downloaded") or ev.get("done") or 0)
             total = int(ev.get("bytes_total") or ev.get("total") or job.bytes_total or 0)
             job.bytes_done = done
             if total > 0:

@@ -145,22 +145,26 @@ def cmd_download_catalog(args: argparse.Namespace) -> int:
         argv.extend(["--source", str(args.source)])
     if args.draft_vocab:
         argv.extend(["--draft-vocab", str(args.draft_vocab)])
-    if args.drafter:
-        argv.extend(["--drafter", str(args.drafter)])
-    if args.mtp:
+    if args.drafter and args.drafter.lower() != "auto":
+        drafter_val = "dfly2" if args.drafter.lower() == "dfly" else args.drafter
+        argv.extend(["--drafter", str(drafter_val)])
+    if args.mtp and args.mtp.lower() != "auto":
         argv.extend(["--mtp", str(args.mtp)])
     if args.loop:
         argv.extend(["--loop", str(args.loop)])
     if args.effort:
         argv.extend(["--effort", str(args.effort)])
 
-    # Check both sys.argv and setup.main(argv) cleanly
+    prev_argv = sys.argv
+    sys.argv = [str(terminal_dir / "setup.py"), *argv]
     try:
-        rc = setup.main(argv)
+        rc = setup.main()
         return int(rc or 0)
     except SystemExit as exc:
         code = exc.code
         return int(code) if isinstance(code, int) else (0 if code is None else 1)
+    finally:
+        sys.argv = prev_argv
 
 
 def main() -> int:

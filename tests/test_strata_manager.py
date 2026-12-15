@@ -146,3 +146,53 @@ def test_salad_deploy_payload_builder() -> None:
     assert payload["startup_probe"]["http"]["headers"] == []
     assert payload["networking"]["port"] == 8080
     assert payload["networking"]["auth"] is False
+
+
+def test_strata_bridge_download_catalog_uses_sys_argv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+    from control_plane import strata_bridge
+
+    tdir = tmp_path / "terminal"
+    tdir.mkdir(parents=True)
+    captured: dict[str, list[str]] = {}
+    (tdir / "setup.py").write_text("# stub", encoding="utf-8")
+
+    class FakeSetup:
+        @staticmethod
+        def main() -> int:  # strictly 0 positional args like Strata setup.py
+            captured["argv"] = list(sys.argv)
+            return 0
+
+    monkeypatch.setitem(sys.modules, "setup", FakeSetup)
+    args = argparse.Namespace(
+        terminal_dir=str(tdir),
+        family="qwen4-35b-a3b",
+        model="Balanced",
+        data_dir=str(tmp_path / "data"),
+        context="262144",
+        kv="int8",
+        vision="on",
+        ple="q8",
+        source="",
+        draft_vocab="",
+        drafter="auto",
+        mtp="auto",
+        loop="",
+        effort="",
+        allow_no_engine=True,
+        output="jsonl",
+    )
+    rc = strata_bridge.cmd_download_catalog(args)
+    assert rc == 0
+    argv = captured["argv"]
+    assert argv[0].endswith("setup.py")
+    assert "--family" in argv and "qwen4-35b-a3b" in argv
+    assert "--model" in argv and "Balanced" in argv
+    assert "--kv" in argv and "int8" in argv
+    assert "--ple" in argv and "q8" in argv
+    assert "--vision" in argv and "yes" in argv
+    assert "--drafter" not in argv
+    assert "--mtp" not in argv
+
