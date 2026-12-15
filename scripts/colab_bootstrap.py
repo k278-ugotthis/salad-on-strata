@@ -642,6 +642,16 @@ def start_cloudflared_tunnel(
     return proc, url
 
 
+def _extract_pinggy_url(content: str) -> str | None:
+    for m in re.finditer(r"https://[a-zA-Z0-9.-]+\.pinggy\.(?:link|online)\b", content):
+        url = m.group(0)
+        host = urllib.parse.urlparse(url).hostname or ""
+        if host.startswith(("dashboard.", "www.", "docs.")):
+            continue
+        return url
+    return None
+
+
 def start_pinggy_tunnel(
     port: int,
     log_path: Path = Path("/tmp/pinggy.log"),
@@ -683,9 +693,8 @@ def start_pinggy_tunnel(
             break
         try:
             content = log_path.read_text(encoding="utf-8", errors="replace")
-            m = re.search(r"https://[a-zA-Z0-9.-]+\.pinggy\.(?:link|io|online)", content)
-            if m:
-                url = m.group(0)
+            url = _extract_pinggy_url(content)
+            if url:
                 break
         except OSError:
             pass
@@ -696,6 +705,9 @@ def start_pinggy_tunnel(
             Path("/tmp/strata-tunnel-url").write_text(url + "\n", encoding="utf-8")
         except OSError:
             pass
+    else:
+        tail = _tail_text(log_path, max_lines=20)
+        print(f"[WARN] Pinggy tunnel did not return a URL within {timeout:.0f}s.\n{tail}", flush=True)
     return proc, url
 
 

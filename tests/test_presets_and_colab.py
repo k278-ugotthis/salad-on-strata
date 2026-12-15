@@ -294,6 +294,15 @@ def test_colab_bootstrap_tag_selection_and_oci_extract(tmp_path: Path) -> None:
         picked = cb._pick_free_port(busy_port, fallbacks=(busy_port, 59876, 59877))
         assert picked != busy_port
 
+    # Pinggy parser must ignore banner marketing URL and capture actual tunnel URL
+    banner = (
+        "You are not authenticated. Upgrade at https://dashboard.pinggy.io\n"
+        "http://abc-123.a.free.pinggy.link\n"
+        "https://abc-123.a.free.pinggy.link\n"
+    )
+    assert cb._extract_pinggy_url(banner) == "https://abc-123.a.free.pinggy.link"
+    assert cb._extract_pinggy_url("Visit https://dashboard.pinggy.io only") is None
+
 
 def test_colab_notebook_valid_structure_and_python_syntax() -> None:
     nb_path = Path(__file__).resolve().parents[1] / "colab" / "salad_on_strata_colab.ipynb"
