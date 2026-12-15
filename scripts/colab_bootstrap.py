@@ -496,18 +496,37 @@ def sync_control_plane_from_github(
                             pass
 
 
+def _parse_ver_prefix(v: str) -> tuple[int, ...]:
+    nums: list[int] = []
+    for part in str(v or "").split(".")[:3]:
+        m = re.match(r"(\d+)", part)
+        if not m:
+            break
+        nums.append(int(m.group(1)))
+    return tuple(nums)
+
+
 def ensure_control_plane_deps(python_exe: str = sys.executable) -> None:
-    """Ensure lightweight runtime dependencies for control_plane.app exist."""
+    """Ensure lightweight runtime dependencies for control_plane.app exist and meet min versions."""
+    import importlib.metadata as ilm
+
     needed = []
-    for mod, pkg in (
-        ("aiohttp", "aiohttp>=3.10"),
-        ("psutil", "psutil>=5.9"),
-        ("huggingface_hub", "huggingface_hub>=0.27"),
-        ("hf_transfer", "hf_transfer>=0.1.8"),
-        ("requests", "requests>=2.31"),
+    for mod, dist_name, min_ver, pkg in (
+        ("aiohttp", "aiohttp", (3, 9), "aiohttp>=3.10"),
+        ("psutil", "psutil", (5, 9), "psutil>=5.9"),
+        ("huggingface_hub", "huggingface-hub", (0, 23), "huggingface_hub>=0.27"),
+        ("hf_transfer", "hf-transfer", (0, 1), "hf_transfer>=0.1.8"),
+        ("requests", "requests", (2, 28), "requests>=2.31"),
     ):
         if importlib.util.find_spec(mod) is None:
             needed.append(pkg)
+            continue
+        try:
+            ver = _parse_ver_prefix(ilm.version(dist_name))
+            if ver and ver < min_ver:
+                needed.append(pkg)
+        except Exception:
+            pass
     if needed:
         print(f"Installing control-plane packages: {', '.join(needed)}", flush=True)
         subprocess.check_call([python_exe, "-m", "pip", "install", "-q", *needed])
@@ -640,6 +659,61 @@ def bootstrap_runtime(
     }
 
 
+def _is_port_free(port: int) -> bool:
+    import socket
+
+    if port <= 0:
+        return False
+    # If anything actively accepts connections on loopback IPv4/IPv6, treat as busy
+    for family, addr in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.2)
+                if probe.connect_ex((addr, port)) == 0:
+                    return False
+        except OSError:
+            pass
+    # Verify socket bind succeeds just as _create_dual_stack_socket will do
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s6:
+            s6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            s6.bind(("::", port))
+            return True
+    except OSError:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s4:
+                s4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s4.bind(("0.0.0.0", port))
+                return True
+        except OSError:
+            return False
+
+
+def _pick_free_port(
+    preferred: int,
+    fallbacks: tuple[int, ...] = (8787, 8788, 8789, 8899, 7860, 18088),
+) -> int:
+    import socket
+
+    if _is_port_free(preferred):
+        return preferred
+    for cand in fallbacks:
+        if cand != preferred and _is_port_free(cand):
+            return cand
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("0.0.0.0", 0))
+        return int(s.getsockname()[1])
+
+
+def _tail_text(path: Path, max_lines: int = 40) -> str:
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(lines[-max_lines:])
+    except OSError:
+        return ""
+
+
 def launch_control_plane(
     *,
     port: int = 8080,
@@ -661,6 +735,17 @@ def launch_control_plane(
     Path("/tmp/strata-tunnel-url").unlink(missing_ok=True)
     ensure_control_plane_deps()
 
+    actual_port = _pick_free_port(port)
+    if actual_port != port:
+        print(
+            f"[bootstrap] Port {port} is already in use (common on Colab); using free port {actual_port}.",
+            flush=True,
+        )
+    actual_internal_port = _pick_free_port(
+        internal_port,
+        fallbacks=(18081, 18082, 18083, 18090, 18099),
+    )
+
     if data_dir is None:
         if Path("/content/drive/MyDrive").is_dir() and os.environ.get("COLAB_USE_DRIVE", "") in ("1", "true", "yes"):
             data_dir = Path("/content/drive/MyDrive/strata-data")
@@ -678,9 +763,9 @@ def launch_control_plane(
     env = os.environ.copy()
     env.update(
         {
-            "PORT": str(port),
+            "PORT": str(actual_port),
             "SETUP_HOST": "::",
-            "STRATA_INTERNAL_PORT": str(internal_port),
+            "STRATA_INTERNAL_PORT": str(actual_internal_port),
             "DATA_DIR": str(data_dir),
             "STRATA_DATA_DIR": str(data_dir / "Strata-data"),
             "STRATA_INSTALL_DIR": str(data_dir / "install"),
@@ -723,13 +808,15 @@ def launch_control_plane(
         )
     Path("/tmp/salad-control.pid").write_text(str(proc.pid), encoding="utf-8")
 
-    live_url = f"http://127.0.0.1:{port}/live"
+    live_url = f"http://127.0.0.1:{actual_port}/live"
     deadline = time.time() + 45.0
     ready = False
     while time.time() < deadline:
         if proc.poll() is not None:
+            tail = _tail_text(log_file)
             raise RuntimeError(
-                f"control_plane.app exited early with code {proc.returncode}. Check {log_file}"
+                f"control_plane.app exited early with code {proc.returncode}. "
+                f"Log ({log_file}):\n{tail}"
             )
         try:
             with urllib.request.urlopen(live_url, timeout=2.0) as resp:
@@ -740,17 +827,22 @@ def launch_control_plane(
             time.sleep(0.5)
 
     if not ready:
-        raise RuntimeError(f"Control Plane did not become ready at {live_url} within 45s. Check {log_file}")
+        tail = _tail_text(log_file)
+        raise RuntimeError(
+            f"Control Plane did not become ready at {live_url} within 45s. "
+            f"Log ({log_file}):\n{tail}"
+        )
 
     tunnel_url: str | None = None
     tunnel_proc: subprocess.Popen[str] | None = None
     if tunnel == "cloudflared":
-        tunnel_proc, tunnel_url = start_cloudflared_tunnel(port)
+        tunnel_proc, tunnel_url = start_cloudflared_tunnel(actual_port)
 
     return {
         "pid": proc.pid,
-        "port": port,
-        "local_url": f"http://127.0.0.1:{port}/setup",
+        "port": actual_port,
+        "internal_port": actual_internal_port,
+        "local_url": f"http://127.0.0.1:{actual_port}/setup",
         "tunnel_url": tunnel_url,
         "tunnel_pid": tunnel_proc.pid if tunnel_proc else None,
         "api_key": resolved_key,
@@ -934,9 +1026,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Server Log        : {started['log_file']}", flush=True)
 
     if args.foreground:
+        launch_kwargs["port"] = started["port"]
+        launch_kwargs["internal_port"] = started["internal_port"]
         launch_kwargs["api_key"] = started["api_key"]
         keep_alive_loop(
-            port=args.port,
+            port=started["port"],
             interval_sec=args.keepalive_interval,
             tunnel=args.tunnel,
             auto_restart_tunnel=True,

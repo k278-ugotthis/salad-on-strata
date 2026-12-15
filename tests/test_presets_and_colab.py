@@ -285,6 +285,15 @@ def test_colab_bootstrap_tag_selection_and_oci_extract(tmp_path: Path) -> None:
     assert cb._pid_alive(pid_file) is False
     cb.keep_alive_loop(port=59999, interval_sec=1.0, tunnel="none", auto_restart_tunnel=False, max_cycles=1)
 
+    # Free port picker avoids an occupied preferred port cleanly
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as holder:
+        holder.bind(("127.0.0.1", 0))
+        holder.listen(1)
+        busy_port = holder.getsockname()[1]
+        picked = cb._pick_free_port(busy_port, fallbacks=(busy_port, 59876, 59877))
+        assert picked != busy_port
+
 
 def test_colab_notebook_valid_structure_and_python_syntax() -> None:
     nb_path = Path(__file__).resolve().parents[1] / "colab" / "salad_on_strata_colab.ipynb"
