@@ -7,6 +7,10 @@
     system: null,
     status: null,
     catalog: null,
+    hwPresets: null,
+    selectedPresetId: null,
+    autoPopulatedOnce: false,
+    presetFilter: { compat: "all", family: "", colabOnly: false, search: "" },
     apiKey: { mode: "key", enabled: true, api_key: "" },
     filter: "all",
     search: "",
@@ -18,6 +22,17 @@
 
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+  function parseSimProfile() {
+    const raw = ($("#sim-profile")?.value || "24,64,250,sm_89,salad").split(",");
+    return {
+      vram: raw[0] ?? "24",
+      ram: raw[1] ?? "64",
+      disk: raw[2] ?? "",
+      arch: raw[3] ?? "",
+      platform: raw[4] ?? "",
+    };
+  }
 
   function esc(val) {
     return String(val ?? "")
@@ -209,6 +224,43 @@
       </div>
     `;
 
+    const colabBanner = $("#colab-banner");
+    const colab = sys?.colab || sys?.runtime?.colab;
+    if (colabBanner) {
+      if (colab && colab.on_colab) {
+        colabBanner.hidden = false;
+        const g0 = (sys?.gpu?.gpus || [])[0];
+        const gpuLabel = colab.gpu_hint || (g0 ? g0.name : "GPU/CPU");
+        $("#colab-banner-detail").textContent =
+          `GPU: ${gpuLabel} • Storage: ${esc(sys?.storage?.strata_data_dir || "/content/strata-data")} • ` +
+          `Google Drive: ${colab.drive_mounted ? "Mounted (/content/drive/MyDrive)" : "Local /content SSD"}` +
+          (colab.tunnel_url ? ` • Tunnel: ${colab.tunnel_url}` : "");
+        const actionsEl = $("#colab-banner-actions");
+        if (actionsEl) {
+          actionsEl.innerHTML =
+            (colab.tunnel_url
+              ? `<button class="btn btn-sm" id="btn-copy-colab-tunnel">Copy Tunnel URL</button>`
+              : "") +
+            `<button class="btn btn-primary btn-sm" id="btn-filter-colab-presets">Colab Presets</button>`;
+          $("#btn-copy-colab-tunnel")?.addEventListener("click", async () => {
+            await navigator.clipboard.writeText(colab.tunnel_url);
+            toast("Copied Colab public tunnel URL", "ok");
+          });
+          $("#btn-filter-colab-presets")?.addEventListener("click", () => {
+            const cb = $("#hw-preset-colab-only");
+            if (cb) {
+              cb.checked = true;
+              state.presetFilter.colabOnly = true;
+              refreshHardwarePresets();
+              $("#hw-preset-panel")?.scrollIntoView({ behavior: "smooth" });
+            }
+          });
+        }
+      } else {
+        colabBanner.hidden = true;
+      }
+    }
+
     const reBtn = $("#btn-salad-reallocate");
     if (reBtn) {
       reBtn.addEventListener("click", async () => {
@@ -232,8 +284,10 @@
     const simOn = $("#sim-toggle").checked;
     let url = `/setup-api/catalog?refresh=${force ? 1 : 0}`;
     if (simOn) {
-      const [v, r] = $("#sim-profile").value.split(",");
-      url += `&simulate_vram_gb=${encodeURIComponent(v)}&simulate_ram_gb=${encodeURIComponent(r)}`;
+      const sim = parseSimProfile();
+      url += `&simulate_vram_gb=${encodeURIComponent(sim.vram)}&simulate_ram_gb=${encodeURIComponent(sim.ram)}`;
+      if (sim.disk) url += `&simulate_disk_gb=${encodeURIComponent(sim.disk)}`;
+      if (sim.arch) url += `&simulate_arch=${encodeURIComponent(sim.arch)}`;
     }
     try {
       const data = await apiFetch(url);
@@ -345,9 +399,18 @@
   $("#sim-toggle").addEventListener("change", (e) => {
     $("#sim-profile").disabled = !e.target.checked;
     refreshCatalog(true);
+    refreshHardwarePresets();
   });
-  $("#sim-profile").addEventListener("change", () => refreshCatalog(true));
-  $("#btn-refresh-catalog").addEventListener("click", () => refreshCatalog(true));
+  $("#sim-profile").addEventListener("change", () => {
+    if ($("#sim-toggle").checked) {
+      refreshCatalog(true);
+      refreshHardwarePresets();
+    }
+  });
+  $("#btn-refresh-catalog").addEventListener("click", () => {
+    refreshCatalog(true);
+    refreshHardwarePresets();
+  });
 
   // ------------------------------------------------------------------ Launch Params & Lifecycle
 
@@ -372,7 +435,11 @@
       tier: $("#cfg-tier").value.trim(),
       vram_budget_gib: $("#cfg-vram-budget").value.trim(),
       ram_budget_gib: $("#cfg-ram-budget").value.trim(),
+      mtp: $("#cfg-mtp").value,
+      split_engine: $("#cfg-split-engine").value,
+      expert_skip: $("#cfg-expert-skip").value.trim(),
       turbo: $("#cfg-turbo").checked,
+      turbo_ssd: $("#cfg-turbo-ssd").checked,
       turbo_max: $("#cfg-turbo-max").checked,
       fast_kernels: $("#cfg-fast-kernels").checked,
       deterministic: $("#cfg-deterministic").checked,
@@ -415,7 +482,11 @@
     $("#cfg-tier").value = p.tier || "";
     $("#cfg-vram-budget").value = p.vram_budget_gib || "";
     $("#cfg-ram-budget").value = p.ram_budget_gib || "";
+    $("#cfg-mtp").value = p.mtp || "";
+    $("#cfg-split-engine").value = p.split_engine || "";
+    $("#cfg-expert-skip").value = p.expert_skip || "";
     $("#cfg-turbo").checked = Boolean(p.turbo);
+    $("#cfg-turbo-ssd").checked = Boolean(p.turbo_ssd);
     $("#cfg-turbo-max").checked = Boolean(p.turbo_max);
     $("#cfg-fast-kernels").checked = Boolean(p.fast_kernels);
     $("#cfg-deterministic").checked = Boolean(p.deterministic);
@@ -537,6 +608,191 @@
       toast(`Save preset error: ${err.message}`, "err");
     }
   });
+
+  // ------------------------------------------------------------------ Auto Hardware Presets (GPU VRAM + RAM Catalog)
+
+  function _formatCtxShort(ctx) {
+    const n = Number(ctx);
+    if (!Number.isFinite(n) || n <= 0) return String(ctx || "Auto");
+    return n >= 1024 ? `${Math.round(n / 1024)}K` : String(n);
+  }
+
+  function renderHardwarePresets() {
+    const data = state.hwPresets;
+    const grid = $("#hw-preset-grid");
+    const sub = $("#hw-preset-subtitle");
+    if (!grid || !sub) return;
+    if (!data) {
+      grid.innerHTML = '<div class="muted small">Loading hardware presets...</div>';
+      return;
+    }
+
+    const hw = data.hardware || {};
+    const simTag = hw.simulated ? "Simulated" : "Detected";
+    const platTag = (hw.platform || "host").toUpperCase();
+    sub.textContent = `${simTag} (${platTag}): ${hw.vram_gb || 0} GB VRAM (${hw.gpu_count || 0} GPU) • ${hw.ram_gb || 0} GB RAM • ${hw.disk_free_gb || 0} GB Free — Showing ${data.filtered_count || 0}/${data.total_presets || 0}`;
+
+    const presets = data.presets || [];
+    if (!presets.length) {
+      grid.innerHTML = '<div class="muted small">No hardware presets match current filter.</div>';
+      return;
+    }
+
+    grid.innerHTML = presets
+      .map((p) => {
+        const c = p.compat || "compatible";
+        const isRec = c === "recommended";
+        const isSel = state.selectedPresetId === p.id;
+        const badgeCls = isRec ? "recommended" : c === "compatible" ? "fits" : c === "tight" ? "tight" : "disk";
+        const badgeText = isRec ? "RECOMMENDED" : c === "compatible" ? "COMPATIBLE" : c === "tight" ? "TIGHT" : "INCOMPATIBLE";
+        const pr = p.params || {};
+        const req = p.requirements || {};
+
+        const pills = [
+          `<span class="badge info">${esc(pr.family)} / ${esc(pr.model)}</span>`,
+          `<span class="badge">Ctx ${_formatCtxShort(pr.context)}</span>`,
+          pr.kv ? `<span class="badge">KV ${esc(pr.kv)}</span>` : "",
+          pr.parallel ? `<span class="badge">P${esc(pr.parallel)}</span>` : "",
+          pr.vision ? `<span class="badge">Vision ${esc(pr.vision)}</span>` : "",
+          pr.tune ? `<span class="badge">Tune ${esc(pr.tune)}</span>` : "",
+          pr.drafting && pr.drafting !== "off" ? `<span class="badge">Drafting ${esc(pr.drafting)}${pr.draft_vocab ? `:${esc(pr.draft_vocab)}` : ""}</span>` : "",
+          pr.mtp && pr.mtp !== "off" ? `<span class="badge">MTP ${esc(pr.mtp)}</span>` : "",
+          pr.effort ? `<span class="badge">Effort ${esc(pr.effort)}</span>` : "",
+          pr.loop && pr.loop !== "off" ? `<span class="badge">Loop ${esc(pr.loop)}</span>` : "",
+          pr.ple && pr.ple !== "off" ? `<span class="badge">PLE ${esc(pr.ple)}</span>` : "",
+          pr.tier ? `<span class="badge">Tier ${esc(pr.tier)}</span>` : "",
+          pr.thinking && pr.thinking !== "auto" ? `<span class="badge">Thinking ${esc(pr.thinking)}</span>` : "",
+          pr.turbo_ssd ? `<span class="badge">Turbo-SSD</span>` : "",
+          ...(Array.isArray(pr.extra_sets) ? pr.extra_sets.map((s) => `<span class="badge">${esc(s)}</span>`) : []),
+        ]
+          .filter(Boolean)
+          .join("");
+
+        return `
+          <div class="preset-card ${isRec ? "recommended" : ""} ${isSel ? "selected" : ""} ${c === "incompatible" ? "incompatible" : ""}">
+            <div>
+              <div class="card-header" style="margin-bottom: 4px;">
+                <strong style="font-size: 13px;">${esc(p.name)}</strong>
+                <div class="row-actions">
+                  ${p.colab_ready ? '<span class="badge colab">Colab</span>' : ""}
+                  <span class="badge ${badgeCls}">${badgeText}</span>
+                </div>
+              </div>
+              <div class="small muted" style="margin-bottom: 6px;">${esc(p.tier_label)} &bull; Min ${esc(req.min_vram_gb || 0)}G VRAM / ${esc(req.min_ram_gb || 0)}G RAM / ${esc(req.min_disk_gb || 0)}G Disk</div>
+              <div class="small" style="margin-bottom: 8px; color: #c9d1d9;">${esc(p.summary)}</div>
+              <div class="preset-flags">${pills}</div>
+              <div class="small muted" style="margin-top: 8px;">${esc(p.compat_reason || "")}</div>
+            </div>
+            <div class="row-actions" style="margin-top: 6px;">
+              <button class="btn btn-success btn-sm btn-apply-hw-preset" data-preset-id="${esc(p.id)}">Apply Preset</button>
+              <button class="btn btn-primary btn-sm btn-plan-hw-preset" data-preset-id="${esc(p.id)}">Apply &amp; Plan</button>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    $$(".btn-apply-hw-preset").forEach((btn) =>
+      btn.addEventListener("click", () => applyHardwarePreset(btn.dataset.presetId, false))
+    );
+    $$(".btn-plan-hw-preset").forEach((btn) =>
+      btn.addEventListener("click", () => applyHardwarePreset(btn.dataset.presetId, true))
+    );
+  }
+
+  async function applyHardwarePreset(presetId, runPlan = false, opts = {}) {
+    try {
+      const payload = { preset_id: presetId || "auto", run_plan: false };
+      if ($("#sim-toggle")?.checked) {
+        const sim = parseSimProfile();
+        payload.simulate_vram_gb = sim.vram;
+        payload.simulate_ram_gb = sim.ram;
+        if (sim.disk) payload.simulate_disk_gb = sim.disk;
+        if (sim.arch) payload.simulate_arch = sim.arch;
+        if (sim.platform) payload.simulate_platform = sim.platform;
+      }
+      const res = await apiFetch("/setup-api/hardware-presets/apply", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (!res || !res.params) return;
+      state.selectedPresetId = res.preset?.id || presetId;
+      state.autoPopulatedOnce = true;
+      applyLaunchParams(res.params);
+      const adv = document.querySelector("#launch-panel details.adv");
+      if (adv) adv.open = true;
+      renderHardwarePresets();
+      if (!opts.silent) {
+        toast(`Applied preset: ${res.preset?.name || state.selectedPresetId}`, "ok");
+      }
+      if (runPlan) {
+        if ($("#sim-toggle")?.checked) {
+          toast("Preview simulator active: applied parameters to Launch Configurator (turn off Preview Fit to run --plan on actual GPU).", "info");
+        } else {
+          $("#btn-plan")?.click();
+        }
+      }
+    } catch (err) {
+      if (!opts.silent) toast(`Apply preset failed: ${err.message}`, "err");
+    }
+  }
+
+  async function refreshHardwarePresets() {
+    try {
+      const params = new URLSearchParams();
+      if ($("#sim-toggle")?.checked) {
+        const sim = parseSimProfile();
+        params.set("simulate_vram_gb", sim.vram);
+        params.set("simulate_ram_gb", sim.ram);
+        if (sim.disk) params.set("simulate_disk_gb", sim.disk);
+        if (sim.arch) params.set("simulate_arch", sim.arch);
+        if (sim.platform) params.set("simulate_platform", sim.platform);
+      }
+      const f = state.presetFilter || {};
+      if (f.compat && f.compat !== "all") params.set("compat", f.compat);
+      if (f.family) params.set("family", f.family);
+      if (f.colabOnly) params.set("colab_only", "1");
+      if (f.search) params.set("q", f.search);
+
+      const data = await apiFetch(`/setup-api/hardware-presets?${params.toString()}`);
+      state.hwPresets = data;
+      renderHardwarePresets();
+
+      const runtimeStatus = state.status?.status || "stopped";
+      const hasConfigInput = Boolean($("#cfg-model")?.value?.trim() || $("#cfg-model-path")?.value?.trim());
+      if (!state.autoPopulatedOnce && runtimeStatus === "stopped" && !hasConfigInput && data.auto_preset_id) {
+        state.autoPopulatedOnce = true;
+        await applyHardwarePreset(data.auto_preset_id, false, { silent: true });
+      }
+    } catch (err) {
+      const grid = $("#hw-preset-grid");
+      if (grid) grid.innerHTML = `<div class="muted small">Failed to load presets: ${esc(err.message)}</div>`;
+    }
+  }
+
+  $$("#hw-preset-compat-chips .chip").forEach((chip) =>
+    chip.addEventListener("click", () => {
+      $$("#hw-preset-compat-chips .chip").forEach((c) => c.classList.remove("active"));
+      chip.classList.add("active");
+      state.presetFilter.compat = chip.dataset.pcompat || "all";
+      refreshHardwarePresets();
+    })
+  );
+  $("#hw-preset-colab-only")?.addEventListener("change", () => {
+    state.presetFilter.colabOnly = Boolean($("#hw-preset-colab-only").checked);
+    refreshHardwarePresets();
+  });
+  $("#hw-preset-family-filter")?.addEventListener("change", () => {
+    state.presetFilter.family = $("#hw-preset-family-filter").value;
+    refreshHardwarePresets();
+  });
+  $("#hw-preset-search")?.addEventListener("input", () => {
+    state.presetFilter.search = $("#hw-preset-search").value.trim();
+    refreshHardwarePresets();
+  });
+  $("#btn-auto-setup-best")?.addEventListener("click", () => applyHardwarePreset("auto", false));
+  $("#btn-auto-plan-best")?.addEventListener("click", () => applyHardwarePreset("auto", true));
+  $("#btn-refresh-hw-presets")?.addEventListener("click", () => refreshHardwarePresets());
 
   // ------------------------------------------------------------------ Downloads, Installed & Storage Cleanup
 
@@ -1055,6 +1311,7 @@ for chunk in resp:
 
   async function refreshAll() {
     await Promise.all([refreshSystem(), refreshStatus(), refreshCatalog(false), refreshPresets(), refreshApiKey()]);
+    await refreshHardwarePresets();
   }
 
   async function initAfterAuth() {

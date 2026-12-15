@@ -171,3 +171,23 @@ tr.selected td { background: rgba(63, 185, 80, 0.09); }
 
 details.adv > summary { cursor: pointer; font-weight: 600; color: var(--accent-2); font-size: 12.5px; padding: 4px 0; }
 .row-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+
+.badge.recommended { background: #113325; color: #56d364; border-color: #2ea043; box-shadow: 0 0 0 1px rgba(63, 185, 80, 0.25); }
+.badge.colab { background: #2d1f0a; color: #f6ad55; border-color: #9c5b14; }
+.preset-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 10px; max-height: 460px; overflow-y: auto; padding-right: 4px; }
+.preset-card {
+  background: #0e141c; border: 1px solid var(--border); border-radius: 9px;
+  padding: 12px; display: flex; flex-direction: column; justify-content: space-between; gap: 8px;
+  transition: border-color 0.15s, background 0.15s;
+}
+.preset-card:hover { border-color: #3d516c; background: #131b25; }
+.preset-card.recommended { border-color: #2ea043; background: rgba(46, 160, 67, 0.06); }
+.preset-card.selected { border-color: var(--accent-2); box-shadow: 0 0 0 1px rgba(88, 166, 255, 0.35); }
+.preset-card.incompatible { opacity: 0.62; }
+.preset-flags { display: flex; flex-wrap: wrap; gap: 5px; }
+.banner-colab {
+  background: linear-gradient(90deg, rgba(224, 122, 47, 0.14), rgba(88, 166, 255, 0.08));
+  border: 1px solid #9c5b14; border-radius: 9px; padding: 10px 14px;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+}
+

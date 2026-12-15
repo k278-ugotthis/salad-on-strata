@@ -43,6 +43,51 @@
         <div class="card"><div class="card-title">Loading node hardware...</div></div>
       </div>
 
+      <div id="colab-banner" class="banner-colab" style="margin-bottom: 14px;" hidden>
+        <div>
+          <strong style="color: #f6ad55;">Google Colab Runtime Detected</strong>
+          <div class="small muted" id="colab-banner-detail"></div>
+        </div>
+        <div class="row-actions" id="colab-banner-actions"></div>
+      </div>
+
+      <!-- Auto Hardware Presets (List Preset by GPU VRAM & System RAM) -->
+      <div class="card" id="hw-preset-panel" style="margin-bottom: 16px;">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">Auto Setup — Hardware Preset Catalog (GPU VRAM &amp; System RAM)</h3>
+            <div class="small muted" id="hw-preset-subtitle">Detecting GPU VRAM, RAM &amp; Disk...</div>
+          </div>
+          <div class="row-actions">
+            <button class="btn btn-success btn-sm" id="btn-auto-setup-best">Auto-Setup Best Preset</button>
+            <button class="btn btn-primary btn-sm" id="btn-auto-plan-best">Auto-Setup &amp; Plan</button>
+            <button class="btn btn-sm" id="btn-refresh-hw-presets">Refresh Presets</button>
+          </div>
+        </div>
+        <div class="toolbar">
+          <div class="chip-row" id="hw-preset-compat-chips">
+            <button class="chip active" data-pcompat="all">All</button>
+            <button class="chip" data-pcompat="recommended">Recommended</button>
+            <button class="chip" data-pcompat="compatible">Compatible</button>
+            <button class="chip" data-pcompat="usable">Usable (incl. Tight)</button>
+            <button class="chip" data-pcompat="tight">Tight / Spill</button>
+          </div>
+          <label class="check small"><input type="checkbox" id="hw-preset-colab-only"> Colab Ready Only</label>
+          <select id="hw-preset-family-filter" style="width: auto; min-width: 150px;">
+            <option value="">All families</option>
+            <option value="qwen4-35b-a3b">qwen4-35b-a3b</option>
+            <option value="inkling-2-mini">inkling-2-mini</option>
+            <option value="coder">coder</option>
+            <option value="qwen">qwen (Qwen3.8-Next)</option>
+            <option value="unsloth">unsloth (Qwen3.8 UD)</option>
+            <option value="hy4-flash">hy4-flash</option>
+            <option value="ling-3.2-air">ling-3.2-air</option>
+          </select>
+          <input class="input" id="hw-preset-search" placeholder="Filter preset (t4, l4, a100, 5090, coding, loop, 256k...)" style="flex: 1; min-width: 210px;">
+        </div>
+        <div class="preset-grid" id="hw-preset-grid"></div>
+      </div>
+
       <div class="split-layout">
         <!-- Left: Model Catalog -->
         <div class="card">
@@ -53,10 +98,19 @@
                 <input type="checkbox" id="sim-toggle"> Preview Fit On:
               </label>
               <select id="sim-profile" style="width: auto;" disabled>
-                <option value="24,64">24GB VRAM / 64GB RAM (RTX 4090)</option>
-                <option value="32,64">32GB VRAM / 64GB RAM (RTX 5090)</option>
-                <option value="48,96">48GB VRAM / 96GB RAM (L40S / A6000)</option>
-                <option value="80,128">80GB VRAM / 128GB RAM (A100 / H100)</option>
+                <option value="15,12.7,110,sm_75,colab">Colab Free — T4 (15 GB VRAM / 12.7 GB RAM)</option>
+                <option value="15,51,160,sm_75,colab">Colab Pro — T4 High-RAM (15 GB VRAM / 51 GB RAM)</option>
+                <option value="16,51,160,sm_70,colab">Colab — V100 High-RAM (16 GB VRAM / 51 GB RAM)</option>
+                <option value="22.5,53,235,sm_89,colab">Colab Pro — L4 (22.5 GB VRAM / 53 GB RAM)</option>
+                <option value="40,83.5,235,sm_80,colab">Colab Pro+ — A100 40GB (40 GB / 83.5 GB RAM)</option>
+                <option value="80,167,235,sm_80,colab">Colab — A100 80GB (80 GB / 167 GB RAM)</option>
+                <option value="12,32,150,sm_86,salad">RTX 3060 / 4070 / 5070 (12 GB VRAM / 32 GB RAM)</option>
+                <option value="16,32,150,sm_120,salad">RTX 4080 / 5080 (16 GB VRAM / 32 GB RAM)</option>
+                <option value="24,64,250,sm_89,salad" selected>RTX 3090 / 4090 (24 GB VRAM / 64 GB RAM)</option>
+                <option value="32,64,250,sm_120,salad">RTX 5090 (32 GB VRAM / 64 GB RAM)</option>
+                <option value="48,96,350,sm_89,salad">L40S / A6000 (48 GB VRAM / 96 GB RAM)</option>
+                <option value="80,128,450,sm_90,salad">A100 / H100 (80 GB VRAM / 128 GB RAM)</option>
+                <option value="0,32,120,,host">CPU-only Host (0 GB VRAM / 32 GB RAM)</option>
               </select>
               <button class="btn btn-sm" id="btn-refresh-catalog">Reload Catalog</button>
             </div>
@@ -234,9 +288,29 @@
               <label class="field">RAM Budget GiB
                 <input class="input" id="cfg-ram-budget" type="number" step="0.5" placeholder="Auto">
               </label>
+              <label class="field">MTP (--mtp)
+                <select id="cfg-mtp">
+                  <option value="">Default</option>
+                  <option value="auto">auto</option>
+                  <option value="on">on</option>
+                  <option value="off">off</option>
+                </select>
+              </label>
+              <label class="field">Split Engine (--split-engine)
+                <select id="cfg-split-engine">
+                  <option value="">Default</option>
+                  <option value="auto">auto</option>
+                  <option value="on">on</option>
+                  <option value="off">off</option>
+                </select>
+              </label>
+              <label class="field">Expert Skip (--expert-skip)
+                <input class="input" id="cfg-expert-skip" placeholder="auto / ratio">
+              </label>
             </div>
             <div class="toolbar" style="margin-top: 8px;">
               <label class="check"><input type="checkbox" id="cfg-turbo"> --turbo</label>
+              <label class="check"><input type="checkbox" id="cfg-turbo-ssd"> --turbo-ssd</label>
               <label class="check"><input type="checkbox" id="cfg-turbo-max"> --turbo-max</label>
               <label class="check"><input type="checkbox" id="cfg-fast-kernels"> --fast-kernels</label>
               <label class="check"><input type="checkbox" id="cfg-deterministic"> --deterministic</label>

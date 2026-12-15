@@ -453,8 +453,40 @@ async def reallocate_salad_node(config: ControlConfig, reason: str = "User reque
             }
 
 
+def detect_colab_runtime() -> dict[str, Any]:
+    """Detect Google Colab runtime metadata, Drive mount, and optional public tunnel URL."""
+    release_tag = os.environ.get("COLAB_RELEASE_TAG", "").strip()
+    gpu_hint = os.environ.get("COLAB_GPU", "").strip()
+    tpu_addr = os.environ.get("COLAB_TPU_ADDR", "").strip()
+    backend_ver = os.environ.get("COLAB_BACKEND_VERSION", "").strip()
+    has_content_dir = os.path.isdir("/content")
+    drive_mounted = os.path.isdir("/content/drive/MyDrive")
+    tunnel_url = (
+        os.environ.get("STRATA_TUNNEL_URL", "").strip()
+        or os.environ.get("COLAB_TUNNEL_URL", "").strip()
+        or None
+    )
+    if not tunnel_url and os.path.isfile("/tmp/strata-tunnel-url"):
+        try:
+            with open("/tmp/strata-tunnel-url", "r", encoding="utf-8") as fh:
+                tunnel_url = fh.read().strip() or None
+        except OSError:
+            tunnel_url = None
+    on_colab = bool(release_tag or gpu_hint or tpu_addr or backend_ver or has_content_dir)
+    return {
+        "on_colab": on_colab,
+        "release_tag": release_tag or None,
+        "gpu_hint": gpu_hint or None,
+        "tpu_addr": tpu_addr or None,
+        "backend_version": backend_ver or None,
+        "content_dir": "/content" if has_content_dir else None,
+        "drive_mounted": drive_mounted,
+        "tunnel_url": tunnel_url,
+    }
+
+
 async def collect_system_info(config: ControlConfig, include_engine: bool = True) -> dict[str, Any]:
-    """Collect unified GPU, RAM, CPU, Storage, Strata Engine, and Salad IMDS snapshot."""
+    """Collect unified GPU, RAM, CPU, Storage, Strata Engine, Colab, and Salad IMDS snapshot."""
     tasks: list[Any] = [detect_gpus(), detect_salad_imds(config)]
     if include_engine:
         tasks.append(detect_strata_engines(config))
@@ -468,6 +500,15 @@ async def collect_system_info(config: ControlConfig, include_engine: bool = True
         else ({"notice": str(results[2])} if include_engine and len(results) > 2 and isinstance(results[2], Exception) else None)
     )
 
+    colab_info = detect_colab_runtime()
+    if colab_info.get("on_colab"):
+        platform = "colab"
+    elif isinstance(salad_info, dict) and salad_info.get("on_salad"):
+        platform = "salad"
+    elif os.path.exists("/.dockerenv"):
+        platform = "docker"
+    else:
+        platform = "host"
     return {
         "timestamp": time.time(),
         "hostname": os.uname().nodename,
@@ -478,4 +519,11 @@ async def collect_system_info(config: ControlConfig, include_engine: bool = True
         "storage": detect_storage(config),
         "engine": engine_info,
         "salad": salad_info,
+        "colab": colab_info,
+        "runtime": {
+            "platform": platform,
+            "on_colab": bool(colab_info.get("on_colab")),
+            "on_salad": bool(isinstance(salad_info, dict) and salad_info.get("on_salad")),
+            "colab": colab_info,
+        },
     }

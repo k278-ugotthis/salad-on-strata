@@ -45,9 +45,32 @@ echo " Web Setup UI     : /setup"
 echo " Health Probes    : /live  /started  /ready  /health"
 echo " Inference APIs   : /v1/chat/completions  /v1/messages  /v1/models"
 echo " Setup Auth       : ${PW_NOTE}"
-echo " Root Mode        : ${ROOT_MODE:-setup} | Auto-Start: ${AUTO_START:-false}"
+echo " Root Mode        : ${ROOT_MODE:-setup} | Auto-Start: ${AUTO_START:-false} | Auto-Preset: ${AUTO_PRESET:-false} (${PRESET_PROFILE:-auto})"
 echo " Data Directory   : ${DATA_DIR}"
 echo "================================================================"
+
+if [ "${TUNNEL:-none}" = "cloudflared" ]; then
+  CF_BIN="$(command -v cloudflared || echo /tmp/cloudflared)"
+  if [ ! -x "$CF_BIN" ]; then
+    echo "[entrypoint] Downloading cloudflared for TUNNEL=cloudflared..."
+    curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" -o "$CF_BIN" && chmod +x "$CF_BIN" || true
+  fi
+  if [ -x "$CF_BIN" ]; then
+    (
+      rm -f /tmp/strata-tunnel-url
+      "$CF_BIN" tunnel --no-autoupdate --url "http://127.0.0.1:${PORT}" >/tmp/cloudflared.log 2>&1 &
+      for _ in $(seq 1 40); do
+        URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n1 || true)
+        if [ -n "$URL" ]; then
+          printf '%s\n' "$URL" > /tmp/strata-tunnel-url
+          echo "[entrypoint] Cloudflared Tunnel URL : ${URL}/setup (OpenAI: ${URL}/v1)"
+          break
+        fi
+        sleep 0.5
+      done
+    ) &
+  fi
+fi
 
 cd /opt/salad-control
 exec /opt/salad-control/venv/bin/python -m control_plane.app

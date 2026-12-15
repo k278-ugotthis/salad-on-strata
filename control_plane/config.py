@@ -53,6 +53,8 @@ class ControlConfig:
     root_mode: str  # "setup" | "chat"
     require_inference_for_ready: bool
     auto_start: bool
+    auto_preset: bool
+    preset_profile: str
     preset_name: str
     imds_base_url: str
     api_key_file: Path
@@ -62,7 +64,18 @@ class ControlConfig:
 
     @classmethod
     def from_env(cls) -> "ControlConfig":
-        data_dir = Path(os.environ.get("DATA_DIR", "/data"))
+        raw_data_dir = os.environ.get("DATA_DIR", "").strip()
+        if raw_data_dir:
+            data_dir = Path(raw_data_dir)
+        elif Path("/content").exists() or os.environ.get("COLAB_RELEASE_TAG") or os.environ.get("COLAB_GPU"):
+            if _env_bool("COLAB_USE_DRIVE", False) and Path("/content/drive/MyDrive").exists():
+                data_dir = Path("/content/drive/MyDrive/strata-data")
+            elif not Path("/data").exists() or not os.access("/data", os.W_OK):
+                data_dir = Path("/content/strata-data")
+            else:
+                data_dir = Path("/data")
+        else:
+            data_dir = Path("/data")
         strata_data_dir = Path(os.environ.get("STRATA_DATA_DIR", str(data_dir / "Strata-data")))
         state_dir = Path(os.environ.get("XDG_STATE_HOME", str(data_dir / "state")))
         config_dir = Path(os.environ.get("XDG_CONFIG_HOME", str(data_dir / "config")))
@@ -127,6 +140,8 @@ class ControlConfig:
             root_mode=root_mode,
             require_inference_for_ready=_env_bool("REQUIRE_INFERENCE_FOR_READY", False),
             auto_start=_env_bool("AUTO_START", False),
+            auto_preset=_env_bool("AUTO_PRESET", False),
+            preset_profile=os.environ.get("PRESET_PROFILE", "").strip(),
             preset_name=os.environ.get("STRATA_PRESET_NAME", "salad-web").strip() or "salad-web",
             imds_base_url=os.environ.get("SALAD_IMDS_URL", "http://169.254.169.254").rstrip("/"),
             api_key_file=state_dir / "inference-auth.json",

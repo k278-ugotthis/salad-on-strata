@@ -1803,7 +1803,211 @@ else:
             "gpu_roles": os.environ.get("GPU_ROLES", "").strip(),
             "tune": os.environ.get("TUNE", "skip").strip() or "skip",
         }
+        for key, env_name in (
+            ("thinking", "THINKING"),
+            ("tier", "TIER"),
+            ("vram_budget_gib", "VRAM_BUDGET_GIB"),
+            ("ram_budget_gib", "RAM_BUDGET_GIB"),
+            ("split_engine", "SPLIT_ENGINE"),
+            ("expert_skip", "EXPERT_SKIP"),
+            ("draft", "DRAFT"),
+            ("cpu_coexec", "CPU_COEXEC"),
+            ("pool_cores", "POOL_CORES"),
+            ("gpu", "STRATA_GPU"),
+            ("backend", "STRATA_BACKEND"),
+            ("gpu_roles", "GPU_ROLES"),
+        ):
+            val = os.environ.get(env_name, "").strip()
+            if val:
+                params[key] = val
+        for key, env_name in (
+            ("turbo_ssd", "TURBO_SSD"),
+            ("tune_allow_small", "TUNE_ALLOW_SMALL"),
+            ("turbo", "TURBO"),
+            ("turbo_max", "TURBO_MAX"),
+            ("fast_kernels", "FAST_KERNELS"),
+            ("deterministic", "DETERMINISTIC"),
+            ("retune", "RETUNE"),
+        ):
+            if os.environ.get(env_name, "").strip().lower() in ("1", "true", "yes", "on"):
+                params[key] = True
         raw_sets = os.environ.get("STRATA_SET", "").strip()
         if raw_sets:
             params["extra_sets"] = [s.strip() for s in re.split(r"[\n,;]+", raw_sets) if "=" in s]
         return {k: v for k, v in params.items() if v != ""}
+
+    async def get_hardware_presets(
+        self,
+        *,
+        simulate_vram_gb: float | None = None,
+        simulate_ram_gb: float | None = None,
+        simulate_disk_gb: float | None = None,
+        simulate_arch: str | None = None,
+        simulate_gpu_count: int | None = None,
+        simulate_platform: str | None = None,
+        compat: str = "all",
+        family: str = "",
+        colab_only: bool = False,
+        search: str = "",
+    ) -> dict[str, Any]:
+        """Evaluate hardware-tailored preset list against live or simulated GPU/RAM/Disk."""
+        from .preset_catalog import evaluate_presets
+
+        sys_info = await collect_system_info(self.config, include_engine=False)
+        installed_configs: list[Any] = []
+        try:
+            installed_data = await self.list_installed_models()
+            installed_configs = list(installed_data.get("strata_configs") or [])
+        except Exception:
+            installed_configs = []
+
+        return evaluate_presets(
+            sys_info,
+            simulate_vram_gb=simulate_vram_gb,
+            simulate_ram_gb=simulate_ram_gb,
+            simulate_disk_gb=simulate_disk_gb,
+            simulate_arch=simulate_arch,
+            simulate_gpu_count=simulate_gpu_count,
+            simulate_platform=simulate_platform,
+            installed_configs=installed_configs,
+            compat_filter=compat,
+            family_filter=family,
+            colab_only=colab_only,
+            search=search,
+        )
+
+    async def apply_hardware_preset(
+        self,
+        preset_id: str = "auto",
+        *,
+        run_plan: bool = False,
+        simulate_vram_gb: float | None = None,
+        simulate_ram_gb: float | None = None,
+        simulate_disk_gb: float | None = None,
+        simulate_arch: str | None = None,
+        simulate_gpu_count: int | None = None,
+        simulate_platform: str | None = None,
+        overrides: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Resolve a hardware preset by id (or 'auto'), merge overrides, and optionally run launch --plan."""
+        evaluated = await self.get_hardware_presets(
+            simulate_vram_gb=simulate_vram_gb,
+            simulate_ram_gb=simulate_ram_gb,
+            simulate_disk_gb=simulate_disk_gb,
+            simulate_arch=simulate_arch,
+            simulate_gpu_count=simulate_gpu_count,
+            simulate_platform=simulate_platform,
+            compat="all",
+        )
+        presets = evaluated.get("presets") or []
+        target = (preset_id or "").strip().lower()
+        if not target or target == "auto":
+            target = str(evaluated.get("auto_preset_id") or "").lower()
+
+        selected: dict[str, Any] | None = None
+        for item in presets:
+            if str(item.get("id") or "").lower() == target:
+                selected = item
+                break
+        if selected is None:
+            if (preset_id or "").strip().lower() not in ("", "auto"):
+                raise ValueError(f"Unknown hardware preset: {preset_id}")
+            selected = presets[0] if presets else None
+
+        params = dict((selected or {}).get("params") or {})
+        if isinstance(overrides, dict):
+            for k, v in overrides.items():
+                if v not in ("", None):
+                    params[k] = v
+
+        plan_res: dict[str, Any] | None = None
+        if run_plan and params and simulate_vram_gb is None and simulate_ram_gb is None:
+            plan_res = await self.plan_launch(params)
+
+        return {
+            "ok": True,
+            "preset": selected,
+            "auto_preset_id": evaluated.get("auto_preset_id"),
+            "hardware": evaluated.get("hardware"),
+            "params": params,
+            "plan": plan_res,
+        }
+
+    async def resolve_autostart_params(self) -> dict[str, Any] | None:
+        """Resolve AUTO_START parameters from explicit env vars or AUTO_PRESET/PRESET_PROFILE."""
+        explicit = self.env_autostart_params()
+        if explicit is not None:
+            return explicit
+        if not (self.config.auto_preset or self.config.preset_profile):
+            return None
+
+        profile = self.config.preset_profile or "auto"
+        try:
+            applied = await self.apply_hardware_preset(profile, run_plan=False)
+        except Exception as exc:
+            self._emit_log("control", f"AUTO_PRESET failed to resolve '{profile}': {exc}")
+            return None
+
+        preset_item = applied.get("preset") or {}
+        if preset_item.get("compat") == "incompatible":
+            self._emit_log(
+                "control",
+                f"AUTO_PRESET skipped: preset '{preset_item.get('id')}' incompatible ({preset_item.get('compat_reason')})",
+            )
+            return None
+
+        params = dict(applied.get("params") or {})
+        for key, env_name in (
+            ("context", "CONTEXT"),
+            ("kv", "KV"),
+            ("vision", "VISION"),
+            ("parallel", "PARALLEL"),
+            ("mtp", "MTP"),
+            ("drafting", "DRAFTING"),
+            ("draft_vocab", "DRAFT_VOCAB"),
+            ("effort", "EFFORT"),
+            ("loop", "LOOP"),
+            ("ple", "PLE"),
+            ("tune", "TUNE"),
+            ("thinking", "THINKING"),
+            ("tier", "TIER"),
+            ("vram_budget_gib", "VRAM_BUDGET_GIB"),
+            ("ram_budget_gib", "RAM_BUDGET_GIB"),
+            ("split_engine", "SPLIT_ENGINE"),
+            ("expert_skip", "EXPERT_SKIP"),
+            ("draft", "DRAFT"),
+            ("cpu_coexec", "CPU_COEXEC"),
+            ("pool_cores", "POOL_CORES"),
+            ("gpu", "STRATA_GPU"),
+            ("backend", "STRATA_BACKEND"),
+            ("gpu_roles", "GPU_ROLES"),
+        ):
+            val = os.environ.get(env_name, "").strip()
+            if val:
+                params[key] = val
+
+        for key, env_name in (
+            ("turbo_ssd", "TURBO_SSD"),
+            ("tune_allow_small", "TUNE_ALLOW_SMALL"),
+            ("turbo", "TURBO"),
+            ("turbo_max", "TURBO_MAX"),
+            ("fast_kernels", "FAST_KERNELS"),
+            ("deterministic", "DETERMINISTIC"),
+            ("retune", "RETUNE"),
+        ):
+            raw_bool = os.environ.get(env_name, "").strip().lower()
+            if raw_bool in ("1", "true", "yes", "on"):
+                params[key] = True
+            elif raw_bool in ("0", "false", "no", "off"):
+                params.pop(key, None)
+
+        raw_sets = os.environ.get("STRATA_SET", "").strip()
+        if raw_sets:
+            existing_sets = list(params.get("extra_sets") or [])
+            for item in re.split(r"[\n,;]+", raw_sets):
+                item = item.strip()
+                if "=" in item and item not in existing_sets:
+                    existing_sets.append(item)
+            params["extra_sets"] = existing_sets
+
+        return params if params else None

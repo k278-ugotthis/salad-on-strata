@@ -108,9 +108,42 @@ Important SaladCloud portal settings:
 | `NO_API_KEY` | `false` | Set `true` to start without inference key auth |
 | `ROOT_MODE` | `setup` | `setup` redirects `/` -> `/setup`; `chat` proxies `/` -> Strata UI when running |
 | `REQUIRE_INFERENCE_FOR_READY` | `false` | When `true`, `/ready` returns `503` until a model is loaded |
-| `AUTO_START` | `false` | When `true`, automatically launches `FAMILY`/`MODEL`/`MODEL_PATH`/`PRESET` on boot |
-| `MODEL`, `FAMILY`, `MODEL_PATH`, `CONTEXT`, `KV`, `PARALLEL`, `VISION`, `TUNE`, `STRATA_SET` | _(unset)_ | Used when `AUTO_START=true` |
+| `AUTO_START` | `false` | When `true`, automatically launches `FAMILY`/`MODEL`/`MODEL_PATH`/`PRESET`, or best matching hardware preset when `AUTO_PRESET=true` |
+| `AUTO_PRESET` | `false` | When `true` with `AUTO_START=true` (or on UI boot), selects optimal hardware preset automatically by detected GPU VRAM + RAM |
+| `PRESET_PROFILE` | _(unset)_ | Target preset ID from Hardware Preset Catalog (`auto`, `colab-t4-highram-qwen4-compact`, `vram-32g-rtx5090-qwen4-balanced`, etc.) |
+| `TUNNEL` | `none` | Set `cloudflared` to open a public `trycloudflare.com` tunnel pointing to Web Setup & `/v1` API |
+| `COLAB_USE_DRIVE` | `false` | In Google Colab, store `/data` on `/content/drive/MyDrive/strata-data` when mounted |
+| `MODEL`, `FAMILY`, `MODEL_PATH`, `CONTEXT`, `KV`, `PARALLEL`, `VISION`, `TUNE`, `DRAFTING`, `EFFORT`, `LOOP`, `PLE`, `TIER`, `STRATA_SET` | _(unset)_ | Launch flags / overrides when `AUTO_START=true` |
 | `PRELOADED_MODELS_DIR` | `/opt/strata-models` | Directory symlinked into `/data/Strata-data` on startup |
+
+---
+
+## Auto Setup — Hardware Preset Catalog (`List Preset`)
+
+The Web Setup UI automatically inspects your **GPU VRAM**, **System RAM**, and **Free Disk** and evaluates a curated preset matrix (from 0 GB CPU-only & 15 GB Colab T4 up to 32 GB RTX 5090 & 80 GB A100/H100), adapting parameters (`--ple q4/q8`, `--vision on/cpu/off`, `--tier A/B/C`, `--split-engine`, `--vram-budget-gib`, `--ram-budget-gib`) live:
+
+- **Compatibility Filters**: `All`, `Recommended`, `Compatible`, `Usable (incl. Tight)`, `Tight / Spill`, `Colab Ready Only`, Family filter, and live search.
+- **1-Click Auto-Setup**: Populates **Context**, **KV Cache**, **Parallel Slots**, **Vision**, **Tune Mode** (`skip` / `quick` / `thorough` / `full`), and **Advanced Strata Parameters** (`--drafting`, `--draft-vocab`, `--mtp`, `--effort`, `--loop`, `--ple`, `--thinking`, `--tier`, `--split-engine`, `--turbo-ssd`, `STRATA_SET`), with optional `--plan` verification.
+
+---
+
+## Running on Google Colab (From This Image Source)
+
+Google Colab runtimes do not provide a Docker daemon, so [`scripts/colab_bootstrap.py`](scripts/colab_bootstrap.py) and [`colab/salad_on_strata_colab.ipynb`](colab/salad_on_strata_colab.ipynb) extract `/opt/strata`, `/opt/salad-control`, and `/usr/local/bin/strata` directly from this image's GHCR OCI layers (with automatic public fallback if your GHCR package is private and `GHCR_TOKEN` is unset):
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/k278-ugotthis/salad-on-strata/blob/main/colab/salad_on_strata_colab.ipynb)
+
+Or run directly inside a Colab cell:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/k278-ugotthis/salad-on-strata/main/scripts/colab_bootstrap.py -o colab_bootstrap.py
+python3 colab_bootstrap.py --flavor auto --tunnel cloudflared
+```
+
+- Automatically selects `:latest-cuda12` for Colab T4 (`sm_75`), V100 (`sm_70`), A100 (`sm_80`), L4 (`sm_89`) or `:latest-cuda13` when newer drivers & `sm_89+` are present.
+- Opens Web Setup UI + `/v1` OpenAI + `/v1/messages` Anthropic endpoints over Colab port proxy iframe and optional Cloudflared Quick Tunnel.
+
+---
 
 ## Running Tests Locally
 

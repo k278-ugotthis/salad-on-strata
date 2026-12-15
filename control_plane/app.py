@@ -84,7 +84,7 @@ class ControlApp:
             self.manager._emit_log("control", f"Linked preloaded models into /data: {linked}")
 
         if self.config.auto_start:
-            params = self.manager.env_autostart_params()
+            params = await self.manager.resolve_autostart_params()
             if params:
                 self.manager._emit_log("control", f"AUTO_START=1 active; launching {params}")
                 asyncio.create_task(self._autostart_task(params))
@@ -203,6 +203,8 @@ class ControlApp:
         r.add_post("/setup-api/model/restart", self.handle_restart_model)
 
         # Presets & API Keys & Salad IMDS & Logs/Events
+        r.add_get("/setup-api/hardware-presets", self.handle_hardware_presets)
+        r.add_post("/setup-api/hardware-presets/apply", self.handle_apply_hardware_preset)
         r.add_get("/setup-api/presets", self.handle_list_presets)
         r.add_post("/setup-api/presets", self.handle_save_preset)
         r.add_delete("/setup-api/presets/{name}", self.handle_delete_preset)
@@ -380,11 +382,15 @@ class ControlApp:
         refresh = request.query.get("refresh", "0") in ("1", "true", "yes")
         sim_vram = request.query.get("simulate_vram_gb", "").strip()
         sim_ram = request.query.get("simulate_ram_gb", "").strip()
+        sim_arch = request.query.get("simulate_arch", "").strip()
+        sim_disk = request.query.get("simulate_disk_gb", "").strip()
 
         mock_hw: dict[str, Any] | None = None
         if sim_vram or sim_ram:
             vram_val = float(sim_vram or 24.0)
             ram_val = float(sim_ram or 64.0)
+            arch_val = sim_arch or ("sm_120" if vram_val >= 30 else ("sm_89" if vram_val >= 20 else "sm_75"))
+            disk_val = float(sim_disk) if sim_disk else detect_storage(self.config)["free_gb"]
             mock_hw = {
                 "os": "Linux 6.8",
                 "machine": "x86_64",
@@ -396,7 +402,7 @@ class ControlApp:
                         "index": 0,
                         "name": f"Simulated NVIDIA GPU ({vram_val:.0f} GB)",
                         "vram_gb": vram_val,
-                        "arch": "sm_89",
+                        "arch": arch_val,
                         "usable": True,
                         "driver": "580.65",
                     }
@@ -405,7 +411,7 @@ class ControlApp:
                 else [],
                 "engine_vendor": "nvidia" if vram_val > 0 else None,
                 "nvidia_smi": vram_val > 0,
-                "disk_free_gb": detect_storage(self.config)["free_gb"],
+                "disk_free_gb": disk_val,
             }
 
         try:
@@ -574,6 +580,91 @@ class ControlApp:
             return web.json_response({"ok": False, "error": str(exc)}, status=500)
 
     # ------------------------------------------------------------------ Presets, API Key, Logs, SSE, IMDS
+
+    async def handle_hardware_presets(self, request: web.Request) -> web.Response:
+        def _opt_float(key: str) -> float | None:
+            raw = request.query.get(key, "").strip()
+            if not raw:
+                return None
+            try:
+                return float(raw)
+            except ValueError:
+                return None
+
+        def _opt_int(key: str) -> int | None:
+            raw = request.query.get(key, "").strip()
+            if not raw:
+                return None
+            try:
+                return int(raw)
+            except ValueError:
+                return None
+
+        compat = request.query.get("compat", "all").strip() or "all"
+        family = request.query.get("family", "").strip()
+        colab_only = request.query.get("colab_only", "0").strip().lower() in ("1", "true", "yes")
+        search = request.query.get("q", "").strip()
+        sim_arch = request.query.get("simulate_arch", "").strip() or None
+        sim_platform = request.query.get("simulate_platform", "").strip() or None
+
+        try:
+            data = await self.manager.get_hardware_presets(
+                simulate_vram_gb=_opt_float("simulate_vram_gb"),
+                simulate_ram_gb=_opt_float("simulate_ram_gb"),
+                simulate_disk_gb=_opt_float("simulate_disk_gb"),
+                simulate_arch=sim_arch,
+                simulate_gpu_count=_opt_int("simulate_gpu_count"),
+                simulate_platform=sim_platform,
+                compat=compat,
+                family=family,
+                colab_only=colab_only,
+                search=search,
+            )
+            return web.json_response({"ok": True, **data})
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+    async def handle_apply_hardware_preset(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON body"}, status=400)
+
+        def _num(val: Any) -> float | None:
+            if val in (None, ""):
+                return None
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                return None
+
+        def _inum(val: Any) -> int | None:
+            if val in (None, ""):
+                return None
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                return None
+
+        try:
+            res = await self.manager.apply_hardware_preset(
+                preset_id=str(body.get("preset_id") or "auto"),
+                run_plan=bool(body.get("run_plan", False)),
+                simulate_vram_gb=_num(body.get("simulate_vram_gb")),
+                simulate_ram_gb=_num(body.get("simulate_ram_gb")),
+                simulate_disk_gb=_num(body.get("simulate_disk_gb")),
+                simulate_arch=str(body.get("simulate_arch") or "").strip() or None,
+                simulate_gpu_count=_inum(body.get("simulate_gpu_count")),
+                simulate_platform=str(body.get("simulate_platform") or "").strip() or None,
+                overrides=body.get("overrides") if isinstance(body.get("overrides"), dict) else None,
+            )
+            return web.json_response(res)
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
 
     async def handle_list_presets(self, _request: web.Request) -> web.Response:
         return web.json_response({"ok": True, **(await self.manager.list_presets())})
