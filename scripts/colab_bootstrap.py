@@ -560,7 +560,46 @@ def _stop_pidfile(pid_path: Path) -> None:
     pid_path.unlink(missing_ok=True)
 
 
-def start_cloudflared_tunnel(port: int, log_path: Path = Path("/tmp/cloudflared.log"), timeout: float = 25.0) -> tuple[subprocess.Popen[str], str | None]:
+def _wait_for_dns(url: str, timeout: float = 18.0) -> bool:
+    """Wait until a newly provisioned tunnel hostname resolves via DNS / 1.1.1.1 DoH."""
+    import socket
+
+    host = urllib.parse.urlparse(url).hostname or ""
+    if not host:
+        return False
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        local_ok = False
+        try:
+            socket.getaddrinfo(host, 443)
+            local_ok = True
+        except OSError:
+            local_ok = False
+
+        doh_ok = False
+        try:
+            doh_req = urllib.request.Request(
+                f"https://1.1.1.1/dns-query?name={urllib.parse.quote(host)}&type=A",
+                headers={"Accept": "application/dns-json", "User-Agent": "salad-on-strata/1.0"},
+            )
+            with urllib.request.urlopen(doh_req, timeout=2.5) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                doh_ok = data.get("Status") == 0 and bool(data.get("Answer"))
+        except Exception:
+            doh_ok = local_ok
+
+        if local_ok and doh_ok:
+            return True
+        time.sleep(1.0)
+    return False
+
+
+def start_cloudflared_tunnel(
+    port: int,
+    log_path: Path = Path("/tmp/cloudflared.log"),
+    timeout: float = 30.0,
+) -> tuple[subprocess.Popen[str], str | None]:
+    _stop_pidfile(Path("/tmp/strata-tunnel.pid"))
     _stop_pidfile(Path("/tmp/cloudflared.pid"))
     cf_bin = install_cloudflared()
     with log_path.open("w", encoding="utf-8") as log_fh:
@@ -571,6 +610,7 @@ def start_cloudflared_tunnel(port: int, log_path: Path = Path("/tmp/cloudflared.
             text=True,
         )
     Path("/tmp/cloudflared.pid").write_text(str(proc.pid), encoding="utf-8")
+    Path("/tmp/strata-tunnel.pid").write_text(str(proc.pid), encoding="utf-8")
     deadline = time.time() + timeout
     url: str | None = None
     while time.time() < deadline:
@@ -586,11 +626,146 @@ def start_cloudflared_tunnel(port: int, log_path: Path = Path("/tmp/cloudflared.
             pass
         time.sleep(0.5)
     if url:
+        print("Waiting for Cloudflare tunnel DNS propagation...", flush=True)
+        resolved = _wait_for_dns(url, timeout=18.0)
+        if not resolved:
+            print(
+                "[WARN] Cloudflare DNS record is still propagating or blocked locally. "
+                "If browser shows DNS error, switch browser DNS to 1.1.1.1/8.8.8.8, "
+                "use Colab proxyPort iframe, or re-run with --tunnel pinggy / --tunnel ngrok.",
+                flush=True,
+            )
         try:
             Path("/tmp/strata-tunnel-url").write_text(url + "\n", encoding="utf-8")
         except OSError:
             pass
     return proc, url
+
+
+def start_pinggy_tunnel(
+    port: int,
+    log_path: Path = Path("/tmp/pinggy.log"),
+    timeout: float = 25.0,
+) -> tuple[subprocess.Popen[str], str | None]:
+    _stop_pidfile(Path("/tmp/strata-tunnel.pid"))
+    _stop_pidfile(Path("/tmp/cloudflared.pid"))
+    ssh_bin = shutil.which("ssh")
+    if not ssh_bin:
+        raise RuntimeError("OpenSSH client (`ssh`) is not installed for --tunnel pinggy.")
+    with log_path.open("w", encoding="utf-8") as log_fh:
+        proc = subprocess.Popen(
+            [
+                ssh_bin,
+                "-p",
+                "443",
+                "-T",
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "UserKnownHostsFile=/dev/null",
+                "-o",
+                "ServerAliveInterval=30",
+                "-o",
+                "BatchMode=yes",
+                f"-R0:127.0.0.1:{port}",
+                "free.pinggy.io",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+    Path("/tmp/strata-tunnel.pid").write_text(str(proc.pid), encoding="utf-8")
+    deadline = time.time() + timeout
+    url: str | None = None
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            break
+        try:
+            content = log_path.read_text(encoding="utf-8", errors="replace")
+            m = re.search(r"https://[a-zA-Z0-9.-]+\.pinggy\.(?:link|io|online)", content)
+            if m:
+                url = m.group(0)
+                break
+        except OSError:
+            pass
+        time.sleep(0.5)
+    if url:
+        _wait_for_dns(url, timeout=10.0)
+        try:
+            Path("/tmp/strata-tunnel-url").write_text(url + "\n", encoding="utf-8")
+        except OSError:
+            pass
+    return proc, url
+
+
+def start_ngrok_tunnel(
+    port: int,
+    authtoken: str = "",
+    log_path: Path = Path("/tmp/ngrok.log"),
+    timeout: float = 25.0,
+) -> tuple[subprocess.Popen[str], str | None]:
+    _stop_pidfile(Path("/tmp/strata-tunnel.pid"))
+    _stop_pidfile(Path("/tmp/cloudflared.pid"))
+    token = (authtoken or os.environ.get("NGROK_AUTHTOKEN", "")).strip()
+    ngrok_bin = shutil.which("ngrok")
+    if not ngrok_bin:
+        if importlib.util.find_spec("pyngrok") is None:
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "pyngrok"])
+        from pyngrok import conf as ngrok_conf, installer as ngrok_installer  # type: ignore
+
+        cfg = ngrok_conf.get_default()
+        ngrok_installer.install_ngrok(cfg.ngrok_path)
+        ngrok_bin = cfg.ngrok_path
+
+    env = os.environ.copy()
+    if token:
+        env["NGROK_AUTHTOKEN"] = token
+    with log_path.open("w", encoding="utf-8") as log_fh:
+        proc = subprocess.Popen(
+            [str(ngrok_bin), "http", str(port), "--log=stdout", "--log-format=logfmt"],
+            env=env,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+    Path("/tmp/strata-tunnel.pid").write_text(str(proc.pid), encoding="utf-8")
+    deadline = time.time() + timeout
+    url: str | None = None
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            break
+        try:
+            content = log_path.read_text(encoding="utf-8", errors="replace")
+            m = re.search(r"https://[a-zA-Z0-9.-]+\.ngrok(?:-free)?\.(?:app|io|dev)", content)
+            if m:
+                url = m.group(0)
+                break
+        except OSError:
+            pass
+        time.sleep(0.5)
+    if url:
+        try:
+            Path("/tmp/strata-tunnel-url").write_text(url + "\n", encoding="utf-8")
+        except OSError:
+            pass
+    return proc, url
+
+
+def start_tunnel(
+    tunnel: str,
+    port: int,
+    *,
+    ngrok_token: str = "",
+) -> tuple[subprocess.Popen[str] | None, str | None]:
+    kind = (tunnel or "none").strip().lower()
+    if kind == "cloudflared":
+        return start_cloudflared_tunnel(port)
+    if kind == "pinggy":
+        return start_pinggy_tunnel(port)
+    if kind == "ngrok":
+        return start_ngrok_tunnel(port, authtoken=ngrok_token)
+    return None, None
 
 
 def bootstrap_runtime(
@@ -726,6 +901,7 @@ def launch_control_plane(
     auto_preset: bool = True,
     preset_profile: str = "",
     tunnel: str = "cloudflared",
+    ngrok_token: str = "",
     control_dir: Path = Path("/opt/salad-control"),
     strata_dir: Path = Path("/opt/strata"),
     log_file: Path = Path("/tmp/salad-strata-control.log"),
@@ -835,14 +1011,15 @@ def launch_control_plane(
 
     tunnel_url: str | None = None
     tunnel_proc: subprocess.Popen[str] | None = None
-    if tunnel == "cloudflared":
-        tunnel_proc, tunnel_url = start_cloudflared_tunnel(actual_port)
+    if tunnel and tunnel != "none":
+        tunnel_proc, tunnel_url = start_tunnel(tunnel, actual_port, ngrok_token=ngrok_token)
 
     return {
         "pid": proc.pid,
         "port": actual_port,
         "internal_port": actual_internal_port,
         "local_url": f"http://127.0.0.1:{actual_port}/setup",
+        "tunnel": tunnel,
         "tunnel_url": tunnel_url,
         "tunnel_pid": tunnel_proc.pid if tunnel_proc else None,
         "api_key": resolved_key,
@@ -878,12 +1055,13 @@ def keep_alive_loop(
     port: int = 8080,
     interval_sec: float = 30.0,
     tunnel: str = "cloudflared",
+    ngrok_token: str = "",
     auto_restart_tunnel: bool = True,
     auto_restart_server: bool = False,
     restart_kwargs: dict[str, Any] | None = None,
     max_cycles: int | None = None,
 ) -> None:
-    """Foreground keep-alive loop: monitors /health + GPU + auto-restarts Cloudflare tunnel if dropped."""
+    """Foreground keep-alive loop: monitors /health + GPU + auto-restarts tunnel if dropped."""
     started_at = time.time()
     cycle = 0
     tunnel_url = ""
@@ -912,14 +1090,15 @@ def keep_alive_loop(
                 except Exception as exc:
                     print(f"[keep-alive] Server restart failed: {exc}", flush=True)
 
-            if tunnel == "cloudflared" and auto_restart_tunnel and not _pid_alive(Path("/tmp/cloudflared.pid")):
-                print("[keep-alive] Cloudflare tunnel process stopped — reconnecting...", flush=True)
+            tunnel_pid_path = Path("/tmp/strata-tunnel.pid")
+            if tunnel in ("cloudflared", "pinggy", "ngrok") and auto_restart_tunnel and not _pid_alive(tunnel_pid_path):
+                print(f"[keep-alive] {tunnel} tunnel process stopped — reconnecting...", flush=True)
                 try:
-                    _, new_url = start_cloudflared_tunnel(port)
+                    _, new_url = start_tunnel(tunnel, port, ngrok_token=ngrok_token)
                     if new_url:
                         tunnel_url = new_url
                         print(
-                            f"[keep-alive] New Cloudflare Tunnel URL: {tunnel_url}/setup "
+                            f"[keep-alive] New {tunnel} Tunnel URL: {tunnel_url}/setup "
                             f"(OpenAI: {tunnel_url}/v1)",
                             flush=True,
                         )
@@ -973,7 +1152,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--api-key", default=os.environ.get("API_KEY", ""))
     parser.add_argument("--auto-start", action="store_true")
     parser.add_argument("--preset", default=os.environ.get("PRESET_PROFILE", "auto"))
-    parser.add_argument("--tunnel", default=os.environ.get("TUNNEL", "cloudflared"), choices=["cloudflared", "none"])
+    parser.add_argument("--tunnel", default=os.environ.get("TUNNEL", "cloudflared"), choices=["cloudflared", "pinggy", "ngrok", "none"])
+    parser.add_argument("--ngrok-token", default=os.environ.get("NGROK_AUTHTOKEN", ""))
     parser.add_argument("--prepare-only", action="store_true", help="Only extract image layers & deps without launching daemon")
     parser.add_argument("--foreground", action="store_true", help="Run continuous keep-alive watchdog loop in foreground")
     parser.add_argument("--keepalive-interval", type=float, default=30.0, help="Seconds between foreground keep-alive heartbeats")
@@ -1011,6 +1191,7 @@ def main(argv: list[str] | None = None) -> int:
         "auto_preset": True,
         "preset_profile": "" if args.preset == "auto" else args.preset,
         "tunnel": args.tunnel,
+        "ngrok_token": args.ngrok_token,
         "control_dir": Path(boot["control_dir"]),
         "strata_dir": Path(boot["strata_dir"]),
     }
@@ -1021,6 +1202,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Web Setup (public): {started['tunnel_url']}/setup", flush=True)
         print(f"OpenAI Base URL   : {started['tunnel_url']}/v1", flush=True)
         print(f"Anthropic URL     : {started['tunnel_url']}", flush=True)
+        if args.tunnel == "cloudflared":
+            print(
+                "Tip               : Nếu mạng VN báo lỗi DNS với *.trycloudflare.com, "
+                "bật Secure DNS (1.1.1.1 / 8.8.8.8) trên trình duyệt, mở qua Colab proxyPort, "
+                "hoặc chạy với --tunnel pinggy / --tunnel ngrok.",
+                flush=True,
+            )
     print(f"API Key           : {started['api_key']}", flush=True)
     print(f"Data Dir          : {started['data_dir']}", flush=True)
     print(f"Server Log        : {started['log_file']}", flush=True)
@@ -1033,6 +1221,7 @@ def main(argv: list[str] | None = None) -> int:
             port=started["port"],
             interval_sec=args.keepalive_interval,
             tunnel=args.tunnel,
+            ngrok_token=args.ngrok_token,
             auto_restart_tunnel=True,
             auto_restart_server=True,
             restart_kwargs=launch_kwargs,
