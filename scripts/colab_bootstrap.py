@@ -788,10 +788,11 @@ def bootstrap_runtime(
     extract_root: Path = Path("/"),
     token: str | None = None,
     allow_fallback: bool = True,
+    prefer_upstream: bool = False,
     local_repo: Path | None = None,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Ensure /opt/strata and /opt/salad-control exist from GHCR image or public fallback."""
+    """Ensure /opt/strata and /opt/salad-control exist from GHCR image or upstream Strata + GitHub."""
     gpu_info = detect_nvidia_gpu()
     chosen_flavor, chosen_tag, warnings = select_colab_flavor_and_tag(gpu_info, flavor=flavor, tag=tag)
     for w in warnings:
@@ -804,20 +805,12 @@ def bootstrap_runtime(
 
     used_source = "cached"
     if force or not (strata_ready and control_ready):
-        full_image = image if ":" in image.split("/")[-1] else f"{image}:{chosen_tag}"
-        print(f"Bootstrapping Strata + Control Plane from OCI image {full_image}...", flush=True)
-        try:
-            res = pull_image_subtrees(full_image, extract_root, token=token)
-            used_source = res["image"]
-        except OCIRegistryError as exc:
-            if not allow_fallback:
-                raise
+        fallback_img = f"{FALLBACK_STRATA_IMAGE}:{chosen_tag}"
+        if prefer_upstream:
             print(
-                f"Primary image {full_image} unavailable ({exc}); falling back to "
-                f"{FALLBACK_STRATA_IMAGE}:{chosen_tag} + GitHub {DEFAULT_GITHUB_REPO}...",
+                f"prefer_upstream enabled: pulling latest upstream {fallback_img} + GitHub {DEFAULT_GITHUB_REPO}...",
                 flush=True,
             )
-            fallback_img = f"{FALLBACK_STRATA_IMAGE}:{chosen_tag}"
             res = pull_image_subtrees(
                 fallback_img,
                 extract_root,
@@ -826,6 +819,28 @@ def bootstrap_runtime(
             )
             sync_control_plane_from_github(control_dir)
             used_source = f"{res['image']} + github:{DEFAULT_GITHUB_REPO}@{GITHUB_REF}"
+        else:
+            full_image = image if ":" in image.split("/")[-1] else f"{image}:{chosen_tag}"
+            print(f"Bootstrapping Strata + Control Plane from OCI image {full_image}...", flush=True)
+            try:
+                res = pull_image_subtrees(full_image, extract_root, token=token)
+                used_source = res["image"]
+            except OCIRegistryError as exc:
+                if not allow_fallback:
+                    raise
+                print(
+                    f"Primary image {full_image} unavailable ({exc}); falling back to "
+                    f"{fallback_img} + GitHub {DEFAULT_GITHUB_REPO}...",
+                    flush=True,
+                )
+                res = pull_image_subtrees(
+                    fallback_img,
+                    extract_root,
+                    token=None,
+                    prefixes=("opt/strata", "usr/local/bin/strata"),
+                )
+                sync_control_plane_from_github(control_dir)
+                used_source = f"{res['image']} + github:{DEFAULT_GITHUB_REPO}@{GITHUB_REF}"
 
     if local_repo and (local_repo / "control_plane").is_dir():
         control_dir.mkdir(parents=True, exist_ok=True)
@@ -1155,7 +1170,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--extract-root", default="/")
     parser.add_argument("--local-repo", default="")
     parser.add_argument("--no-fallback", action="store_true")
-    parser.add_argument("--force", action="store_true")
+    parser.add_argument(
+        "--prefer-upstream",
+        action="store_true",
+        default=os.environ.get("PREFER_UPSTREAM", "").strip().lower() in ("1", "true", "yes"),
+        help="Always pull Strata directly from ghcr.io/niko1221/strata:latest-* + GitHub main",
+    )
+    parser.add_argument("--force", action="store_true", help="Re-download and overwrite cached /opt/strata and /opt/salad-control")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080")))
     parser.add_argument("--data-dir", default=os.environ.get("DATA_DIR", ""))
     parser.add_argument("--use-drive", action="store_true")
@@ -1181,6 +1202,7 @@ def main(argv: list[str] | None = None) -> int:
         extract_root=Path(args.extract_root),
         token=args.token or None,
         allow_fallback=not args.no_fallback,
+        prefer_upstream=args.prefer_upstream,
         local_repo=Path(args.local_repo) if args.local_repo else None,
         force=args.force,
     )

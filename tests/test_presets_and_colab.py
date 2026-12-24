@@ -318,3 +318,29 @@ def test_colab_notebook_valid_structure_and_python_syntax() -> None:
         ]
         if lines:
             ast.parse("".join(lines))
+
+
+def test_colab_bootstrap_prefer_upstream(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cb = _load_colab_bootstrap()
+    pulled: list[tuple[str, tuple[str, ...]]] = []
+    synced: list[Path] = []
+
+    def _fake_pull(image: str, extract_root: Path, *, token=None, prefixes=cb.ALLOWED_LAYER_PREFIXES, verbose=True):
+        pulled.append((image, prefixes))
+        return {"image": image, "layers": 1, "extracted": {}}
+
+    def _fake_sync(control_dir: Path, **kwargs):
+        synced.append(control_dir)
+
+    monkeypatch.setattr(cb, "detect_nvidia_gpu", lambda: {"available": True, "arches": ["sm_80"], "driver_version": "580.82.07"})
+    monkeypatch.setattr(cb, "pull_image_subtrees", _fake_pull)
+    monkeypatch.setattr(cb, "sync_control_plane_from_github", _fake_sync)
+
+    res = cb.bootstrap_runtime(
+        extract_root=tmp_path / "root",
+        prefer_upstream=True,
+    )
+    assert pulled == [(f"{cb.FALLBACK_STRATA_IMAGE}:latest-cuda12", ("opt/strata", "usr/local/bin/strata"))]
+    assert len(synced) == 1
+    assert res["source"].startswith(f"{cb.FALLBACK_STRATA_IMAGE}:latest-cuda12 + github:")
+

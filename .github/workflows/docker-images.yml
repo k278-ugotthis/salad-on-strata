@@ -1,6 +1,9 @@
 name: Build and Publish SaladCloud Strata Images
 
 on:
+  schedule:
+    # Daily check at 04:00 UTC (11:00 Asia/Ho_Chi_Minh) for newer upstream Strata images
+    - cron: "0 4 * * *"
   push:
     branches: [main]
     tags: ["v*"]
@@ -12,13 +15,18 @@ on:
   workflow_dispatch:
     inputs:
       strata_version:
-        description: "Upstream ghcr.io/niko1221/strata tag prefix (latest or e.g. 0.2.31)"
+        description: "Upstream ghcr.io/niko1221/strata tag prefix (latest or e.g. 0.2.41)"
         required: true
         default: "latest"
       flavor:
         description: "Image flavor to build (all, cuda-all, cuda13, cuda12)"
         required: true
         default: "all"
+      force_rebuild:
+        description: "Force rebuild even if upstream digests already match"
+        required: false
+        type: boolean
+        default: true
       preload_family:
         description: "Optional catalog family to bake into /opt/strata-models"
         required: false
@@ -32,8 +40,88 @@ permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: docker-images-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    outputs:
+      strata_version: ${{ steps.inspect.outputs.strata_version }}
+      c12_digest: ${{ steps.inspect.outputs.c12_digest }}
+      c13_digest: ${{ steps.inspect.outputs.c13_digest }}
+      build_cuda12: ${{ steps.inspect.outputs.build_cuda12 }}
+      build_cuda13: ${{ steps.inspect.outputs.build_cuda13 }}
+      build_cuda_all: ${{ steps.inspect.outputs.build_cuda_all }}
+    steps:
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Inspect upstream Strata digests and decide flavors to rebuild
+        id: inspect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REQ_FLAVOR: ${{ github.event.inputs.flavor || 'all' }}
+          SVER: ${{ github.event.inputs.strata_version || 'latest' }}
+          FORCE_REBUILD: ${{ github.event.inputs.force_rebuild || 'false' }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "strata_version=${SVER}" >> "$GITHUB_OUTPUT"
+
+          get_digest() {
+            docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}' 2>/dev/null || echo ""
+          }
+          get_label() {
+            docker buildx imagetools inspect "$1" --format "{{index .Image.Config.Labels \"$2\"}}" 2>/dev/null || echo ""
+          }
+
+          C12_UP="$(get_digest "ghcr.io/niko1221/strata:${SVER}-cuda12")"
+          C13_UP="$(get_digest "ghcr.io/niko1221/strata:${SVER}-cuda13")"
+          echo "c12_digest=${C12_UP}" >> "$GITHUB_OUTPUT"
+          echo "c13_digest=${C13_UP}" >> "$GITHUB_OUTPUT"
+          echo "Upstream cuda12 digest: ${C12_UP:-unknown}"
+          echo "Upstream cuda13 digest: ${C13_UP:-unknown}"
+
+          if [ "${EVENT_NAME}" = "schedule" ] && [ "${FORCE_REBUILD}" != "true" ]; then
+            C12_CUR="$(get_label "${IMAGE}:${SVER}-cuda12" "com.strata.upstream.cuda12.digest")"
+            C13_CUR="$(get_label "${IMAGE}:${SVER}-cuda13" "com.strata.upstream.cuda13.digest")"
+            ALL_C12_CUR="$(get_label "${IMAGE}:${SVER}-cuda-all" "com.strata.upstream.cuda12.digest")"
+            ALL_C13_CUR="$(get_label "${IMAGE}:${SVER}-cuda-all" "com.strata.upstream.cuda13.digest")"
+            echo "Published cuda12 label: ${C12_CUR:-none}"
+            echo "Published cuda13 label: ${C13_CUR:-none}"
+            echo "Published cuda-all labels: c12=${ALL_C12_CUR:-none} c13=${ALL_C13_CUR:-none}"
+
+            B12="false"
+            B13="false"
+            BALL="false"
+            if [ -n "${C12_UP}" ] && [ "${C12_UP}" != "${C12_CUR}" ]; then B12="true"; fi
+            if [ -n "${C13_UP}" ] && [ "${C13_UP}" != "${C13_CUR}" ]; then B13="true"; fi
+            if { [ -n "${C12_UP}" ] && [ "${C12_UP}" != "${ALL_C12_CUR}" ]; } || \
+               { [ -n "${C13_UP}" ] && [ "${C13_UP}" != "${ALL_C13_CUR}" ]; }; then
+              BALL="true"
+            fi
+          else
+            B12="false"
+            B13="false"
+            BALL="false"
+            if [ "${REQ_FLAVOR}" = "all" ] || [ "${REQ_FLAVOR}" = "cuda12" ]; then B12="true"; fi
+            if [ "${REQ_FLAVOR}" = "all" ] || [ "${REQ_FLAVOR}" = "cuda13" ]; then B13="true"; fi
+            if [ "${REQ_FLAVOR}" = "all" ] || [ "${REQ_FLAVOR}" = "cuda-all" ]; then BALL="true"; fi
+          fi
+
+          echo "build_cuda12=${B12}" >> "$GITHUB_OUTPUT"
+          echo "build_cuda13=${B13}" >> "$GITHUB_OUTPUT"
+          echo "build_cuda_all=${BALL}" >> "$GITHUB_OUTPUT"
+          echo "Decision -> cuda12=${B12}, cuda13=${B13}, cuda-all=${BALL}"
+
   build:
+    needs: check-upstream
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -43,15 +131,23 @@ jobs:
           - cuda13
           - cuda12
     steps:
-      - name: Check requested flavor
+      - name: Check whether this flavor needs rebuild
         id: check
+        env:
+          FLAVOR: ${{ matrix.flavor }}
+          B12: ${{ needs.check-upstream.outputs.build_cuda12 }}
+          B13: ${{ needs.check-upstream.outputs.build_cuda13 }}
+          BALL: ${{ needs.check-upstream.outputs.build_cuda_all }}
         run: |
-          REQ="${{ github.event.inputs.flavor || 'all' }}"
-          if [ "$REQ" = "all" ] || [ "$REQ" = "${{ matrix.flavor }}" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
+          if [ "$FLAVOR" = "cuda12" ]; then
+            RUN="$B12"
+          elif [ "$FLAVOR" = "cuda13" ]; then
+            RUN="$B13"
           else
-            echo "run=false" >> "$GITHUB_OUTPUT"
+            RUN="$BALL"
           fi
+          echo "run=${RUN}" >> "$GITHUB_OUTPUT"
+          echo "Flavor ${FLAVOR}: run=${RUN}"
 
       - name: Checkout repository
         if: steps.check.outputs.run == 'true'
@@ -69,13 +165,16 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute image tags
+      - name: Compute image tags and upstream labels
         if: steps.check.outputs.run == 'true'
         id: meta
+        env:
+          FLAVOR: ${{ matrix.flavor }}
+          SVER: ${{ needs.check-upstream.outputs.strata_version }}
+          C12_DIGEST: ${{ needs.check-upstream.outputs.c12_digest }}
+          C13_DIGEST: ${{ needs.check-upstream.outputs.c13_digest }}
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
-          FLAVOR="${{ matrix.flavor }}"
-          SVER="${{ github.event.inputs.strata_version || 'latest' }}"
           TAGS="${IMAGE}:${SVER}-${FLAVOR}"
           if [ "$FLAVOR" = "cuda-all" ] && [ "$SVER" = "latest" ]; then
             TAGS="${TAGS},${IMAGE}:latest"
@@ -85,6 +184,16 @@ jobs:
             TAGS="${TAGS},${IMAGE}:${GIT_TAG}-${FLAVOR}"
           fi
           echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          {
+            echo "labels<<EOF"
+            if [ "$FLAVOR" = "cuda12" ] || [ "$FLAVOR" = "cuda-all" ]; then
+              echo "com.strata.upstream.cuda12.digest=${C12_DIGEST}"
+            fi
+            if [ "$FLAVOR" = "cuda13" ] || [ "$FLAVOR" = "cuda-all" ]; then
+              echo "com.strata.upstream.cuda13.digest=${C13_DIGEST}"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Free GitHub runner disk space for cuda-all
         if: steps.check.outputs.run == 'true' && matrix.flavor == 'cuda-all'
@@ -97,10 +206,12 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          pull: true
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            STRATA_VERSION=${{ github.event.inputs.strata_version || 'latest' }}
+            STRATA_VERSION=${{ needs.check-upstream.outputs.strata_version }}
             STRATA_FLAVOR=${{ matrix.flavor }}
             PRELOAD_FAMILY=${{ github.event.inputs.preload_family || '' }}
             PRELOAD_MODEL=${{ github.event.inputs.preload_model || '' }}

@@ -137,12 +137,17 @@ Or run directly inside a Colab cell:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/k278-ugotthis/salad-on-strata/main/scripts/colab_bootstrap.py -o colab_bootstrap.py
-python3 colab_bootstrap.py --flavor auto --tunnel cloudflared --foreground
+python3 colab_bootstrap.py --flavor auto --prefer-upstream --tunnel cloudflared --foreground
 ```
 
 - Automatically selects `:latest-cuda12` for Colab T4 (`sm_75`), V100 (`sm_70`), A100 (`sm_80`), L4 (`sm_89`) or `:latest-cuda13` when newer drivers & `sm_89+` are present.
-- Opens Web Setup UI + `/v1` OpenAI + `/v1/messages` Anthropic endpoints over Colab port proxy iframe and optional Cloudflared Quick Tunnel.
-- Includes **Cell 6: Keep-Alive Watchdog** (`--foreground`) to keep Colab kernel execution active, log periodic GPU/model heartbeats, and automatically reconnect `cloudflared` or the control plane if either stops.
+- `--prefer-upstream` always pulls the latest `ghcr.io/niko1221/strata:latest-*` + latest `control_plane/` from GitHub `main` (even if your custom GHCR package is public). Add `--force` to update an existing Colab VM that already cached `/opt/strata`.
+- Opens Web Setup UI + `/v1` OpenAI + `/v1/messages` Anthropic endpoints over Colab port proxy iframe and optional Cloudflared / Pinggy / ngrok tunnel.
+- Includes **Cell 6: Keep-Alive Watchdog** (`--foreground`) to keep Colab kernel execution active, log periodic GPU/model heartbeats, and automatically reconnect the tunnel or control plane if either stops.
+
+### Automatic Upstream Strata Rebuilds
+
+[`.github/workflows/docker-images.yml`](.github/workflows/docker-images.yml) checks `ghcr.io/niko1221/strata:latest-cuda12` and `:latest-cuda13` daily (`04:00 UTC`) by comparing manifest digests against the `com.strata.upstream.*.digest` labels on your published GHCR images, and rebuilds only the flavors whose upstream digest changed (also supports manual `workflow_dispatch` with `force_rebuild`).
 
 ---
 
