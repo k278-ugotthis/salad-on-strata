@@ -344,3 +344,176 @@ def test_colab_bootstrap_prefer_upstream(tmp_path: Path, monkeypatch: pytest.Mon
     assert len(synced) == 1
     assert res["source"].startswith(f"{cb.FALLBACK_STRATA_IMAGE}:latest-cuda12 + github:")
 
+
+def test_evaluate_catalog_presets_dynamic_families() -> None:
+    from control_plane.preset_catalog import build_mock_hw, evaluate_catalog_presets
+
+    hw = build_mock_hw(31.84, 64.0, 250.0, arch="sm_120")
+    assert hw["engine_vendor"] == "nvidia"
+    assert hw["gpus"][0]["vendor"] == "nvidia"
+    assert hw["gpus"][0]["usable"] is True
+    assert hw["ram_available_gb"] == 64.0
+
+    mock_catalog = {
+        "families": [
+            {"id": "qwen4-35b-a3b", "title": "Qwen Qwen4-35B-A3B", "images": True},
+            {"id": "nemochonk", "title": "Mistral 5 Nano NemoChonk-Nano-95B-A7B", "images": True},
+            {"id": "glimmer", "title": "Meta Muse-Glimmer 1.5 30B", "images": True},
+            {"id": "deepseek41", "title": "DeepSeek-V4.1-Flash-1214", "images": True},
+            {"id": "ling-3.2-air", "title": "inclusionAI Ling-3.2-Air", "images": True},
+            {"id": "future-moe-200b", "title": "Future MoE 200B", "images": False},
+        ],
+        "models": [
+            {
+                "family": "qwen4-35b-a3b", "model": "Ultra", "verdict": "fits", "words": "fits",
+                "download_gb": 40.9, "memory_gb": 44.1, "need_vram_gb": 0.0, "need_ram_gb": 44.1,
+                "spill_gb": 0.0, "images": True, "contexts": [32768, 65536, 131072, 262144],
+            },
+            {
+                "family": "qwen4-35b-a3b", "model": "Compact", "verdict": "fits", "words": "fits",
+                "download_gb": 22.0, "memory_gb": 24.0, "need_vram_gb": 0.0, "need_ram_gb": 24.0,
+                "spill_gb": 0.0, "images": True, "contexts": [32768, 65536, 131072],
+            },
+            {
+                "family": "nemochonk", "model": "Ultra", "verdict": "fits", "words": "fits",
+                "download_gb": 52.5, "memory_gb": 50.7, "need_vram_gb": 0.0, "need_ram_gb": 50.7,
+                "spill_gb": 0.0, "images": True, "contexts": [65536, 131072, 1048576],
+            },
+            {
+                "family": "glimmer", "model": "UD-Q4_K_XL", "verdict": "fits", "words": "fits",
+                "download_gb": 19.4, "memory_gb": 19.4, "need_vram_gb": 23.0, "need_ram_gb": 0.0,
+                "spill_gb": 0.0, "images": True, "contexts": [32768, 65536, 131072, 1048576],
+            },
+            {
+                "family": "deepseek41", "model": "GSQ-RCO-IQ1_S", "verdict": "slower", "words": "may run slower",
+                "download_gb": 223.5, "memory_gb": 103.8, "need_vram_gb": 31.8, "need_ram_gb": 54.0,
+                "spill_gb": 22.0, "images": True, "contexts": [32768, 65536, 131072, 1048576],
+            },
+            {
+                "family": "deepseek41", "model": "GSQ-RCO-IQ2_XXS", "verdict": "disk", "words": "not enough disk space",
+                "download_gb": 258.4, "memory_gb": 122.0, "need_vram_gb": 31.8, "need_ram_gb": 54.0,
+                "disk_need_gb": 266.4, "spill_gb": 57.0, "images": True, "contexts": [32768, 65536],
+            },
+            {
+                "family": "ling-3.2-air", "model": "SQ-96", "verdict": "slower", "words": "may run slower",
+                "download_gb": 88.7, "memory_gb": 86.5, "need_vram_gb": 0.0, "need_ram_gb": 55.0,
+                "spill_gb": 31.5, "images": True, "contexts": [32768, 131072, 262144],
+            },
+            {
+                "family": "future-moe-200b", "model": "Q4_K_M", "verdict": "fits", "words": "fits",
+                "download_gb": 48.0, "memory_gb": 48.0, "need_vram_gb": 0.0, "need_ram_gb": 48.0,
+                "spill_gb": 0.0, "images": False, "contexts": [32768, 65536, 131072],
+            },
+        ],
+    }
+
+    res = evaluate_catalog_presets(
+        mock_catalog,
+        None,
+        simulate_vram_gb=31.84,
+        simulate_ram_gb=64.0,
+        simulate_disk_gb=250.0,
+        simulate_arch="sm_120",
+        compat_filter="usable",
+        best_per_family=True,
+    )
+    assert res["source"] == "strata_catalog"
+    assert res["auto_preset_id"] == "cat:qwen4-35b-a3b:Ultra"
+    assert res["total_presets"] == 8
+    assert res["usable_count"] == 7  # IQ2_XXS disk-excluded
+
+    by_id = {p["id"]: p for p in res["presets"]}
+    # One best per family (+ Deep Loop variant for Qwen4)
+    assert "cat:qwen4-35b-a3b:Ultra" in by_id
+    assert "cat:qwen4-35b-a3b:Ultra:deep-loop" in by_id
+    assert "cat:qwen4-35b-a3b:Compact" not in by_id
+    assert "cat:deepseek41:GSQ-RCO-IQ1_S" in by_id  # slower stays in usable!
+    assert "cat:deepseek41:GSQ-RCO-IQ2_XXS" not in by_id  # disk excluded!
+    assert "cat:nemochonk:Ultra" in by_id
+    assert "cat:glimmer:UD-Q4_K_XL" in by_id
+    assert "cat:ling-3.2-air:SQ-96" in by_id
+    assert "cat:future-moe-200b:Q4_K_M" in by_id
+
+    # Family-specific launch parameters
+    assert by_id["cat:qwen4-35b-a3b:Ultra"]["params"]["ple"] == "q8"
+    assert by_id["cat:qwen4-35b-a3b:Ultra:deep-loop"]["params"]["loop"] == "on"
+    assert by_id["cat:nemochonk:Ultra"]["params"]["vision"] == "cpu"  # < 40 GB VRAM
+    assert by_id["cat:glimmer:UD-Q4_K_XL"]["params"]["drafting"] == "dflash2"
+    assert by_id["cat:glimmer:UD-Q4_K_XL"]["params"]["vision"] == "gpu"
+    assert by_id["cat:deepseek41:GSQ-RCO-IQ1_S"]["compat"] == "slower"
+    assert by_id["cat:deepseek41:GSQ-RCO-IQ1_S"]["params"]["vision"] == "gpu"
+    assert by_id["cat:ling-3.2-air:SQ-96"]["params"]["tier"] == "C"
+    assert by_id["cat:ling-3.2-air:SQ-96"]["params"]["turbo_ssd"] is True
+
+    # Dynamic families summary list includes all 6 families
+    fam_ids = {f["id"] for f in res["families"]}
+    assert fam_ids == {"qwen4-35b-a3b", "nemochonk", "glimmer", "deepseek41", "ling-3.2-air", "future-moe-200b"}
+
+    # On 48 GB VRAM, NemoChonk switches to GPU vision (--vision on)
+    res_48 = evaluate_catalog_presets(
+        mock_catalog,
+        None,
+        simulate_vram_gb=48.0,
+        simulate_ram_gb=96.0,
+        simulate_disk_gb=400.0,
+        compat_filter="usable",
+        family_filter="nemochonk",
+        best_per_family=False,
+    )
+    assert res_48["presets"][0]["params"]["vision"] == "on"
+
+
+@pytest.mark.asyncio
+async def test_dynamic_catalog_endpoint_integration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path / "data" / "Strata-data"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "data" / "state"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "data" / "config"))
+    monkeypatch.setenv("STRATA_INSTALL_DIR", str(tmp_path / "data" / "install"))
+    monkeypatch.setenv("HOME", str(tmp_path / "data" / "home"))
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "data" / "cache" / "huggingface"))
+    monkeypatch.setenv("SETUP_AUTH", "false")
+
+    strata_bin = tmp_path / "strata" / "terminal" / "bin" / "strata"
+    strata_bin.parent.mkdir(parents=True, exist_ok=True)
+    strata_bin.write_text("#!/bin/sh\nexit 0\n")
+    monkeypatch.setenv("STRATA_BIN", str(strata_bin))
+    monkeypatch.setenv("STRATA_TERMINAL_DIR", str(tmp_path / "strata" / "terminal"))
+    cfg = ControlConfig.from_env()
+    mgr = StrataManager(cfg)
+
+    async def _fake_catalog(*, force_refresh: bool = False, mock_hw=None):
+        return {
+            "families": [{"id": "nemochonk", "title": "Mistral 5 Nano NemoChonk-Nano-95B-A7B", "images": True}],
+            "models": [
+                {
+                    "family": "nemochonk", "model": "Ultra", "verdict": "fits", "words": "fits",
+                    "download_gb": 52.5, "memory_gb": 50.7, "need_ram_gb": 50.7, "need_vram_gb": 0.0,
+                    "images": True, "contexts": [32768, 131072],
+                },
+                {
+                    "family": "nemochonk", "model": "Compact", "verdict": "fits", "words": "fits",
+                    "download_gb": 40.0, "memory_gb": 38.2, "need_ram_gb": 38.2, "need_vram_gb": 0.0,
+                    "images": True, "contexts": [32768, 131072],
+                },
+            ],
+        }
+
+    monkeypatch.setattr(mgr, "get_catalog", _fake_catalog)
+    app = ControlApp(cfg, mgr)
+
+    async with TestClient(TestServer(app.app)) as client:
+        r = await client.get("/setup-api/hardware-presets?simulate_vram_gb=32&simulate_ram_gb=64")
+        assert r.status == 200
+        data = await r.json()
+        assert data["source"] == "strata_catalog"
+        assert len(data["presets"]) == 1  # best_per_family=True by default
+        assert data["presets"][0]["id"] == "cat:nemochonk:Ultra"
+        assert data["families"][0]["id"] == "nemochonk"
+
+        # Unchecking best_per_family shows both builds
+        r_all = await client.get("/setup-api/hardware-presets?simulate_vram_gb=32&simulate_ram_gb=64&best_per_family=0")
+        data_all = await r_all.json()
+        assert len(data_all["presets"]) == 2
+
+

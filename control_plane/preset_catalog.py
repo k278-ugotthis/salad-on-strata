@@ -748,6 +748,62 @@ BUILTIN_PRESETS: list[dict[str, Any]] = [
 ]
 
 
+def build_mock_hw(
+    vram_gb: float,
+    ram_gb: float,
+    disk_free_gb: float,
+    *,
+    arch: str = "",
+    gpu_count: int | None = None,
+    driver: str = "580.65",
+) -> dict[str, Any]:
+    """Build a Strata-compatible mock hardware dict for Catalog fit evaluation."""
+    vram = max(0.0, float(vram_gb))
+    ram = max(0.0, float(ram_gb))
+    disk = max(0.0, float(disk_free_gb))
+    count = int(gpu_count if gpu_count is not None else (1 if vram > 0 else 0))
+    if vram <= 0:
+        count = 0
+    arch_val = (arch or "").strip() or (
+        "sm_120" if vram >= 30 else ("sm_89" if vram >= 20 else ("sm_75" if vram > 0 else ""))
+    )
+    gpus: list[dict[str, Any]] = []
+    if count > 0:
+        per_vram = round(vram / count, 2)
+        for idx in range(count):
+            gpus.append(
+                {
+                    "vendor": "nvidia",
+                    "index": idx,
+                    "name": f"Simulated NVIDIA GPU ({per_vram:.0f} GB)",
+                    "vram_gb": per_vram,
+                    "vram_free_gb": per_vram,
+                    "arch": arch_val,
+                    "sm": arch_val,
+                    "usable": True,
+                    "driver": driver,
+                }
+            )
+    return {
+        "os": "Linux 6.8",
+        "machine": "x86_64",
+        "wsl": False,
+        "ram_gb": ram,
+        "ram_available_gb": ram,
+        "cpu": {
+            "name": "Simulated x86_64 CPU",
+            "cores": 16,
+            "threads": 32,
+            "avx2": True,
+            "avx512": True,
+        },
+        "gpus": gpus,
+        "engine_vendor": "nvidia" if gpus else None,
+        "nvidia_smi": bool(gpus),
+        "disk_free_gb": disk,
+    }
+
+
 def _extract_hardware_metrics(
     system_info: dict[str, Any] | None,
     *,
@@ -809,6 +865,622 @@ def _extract_hardware_metrics(
         "platform": platform,
         "on_colab": platform == "colab" or bool((runtime.get("colab") or {}).get("on_colab")),
         "simulated": simulated,
+    }
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        if val is None or val == "":
+            return default
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _format_ctx_short(ctx: int) -> str:
+    if ctx >= 1048576:
+        return "1M"
+    if ctx >= 1024:
+        return f"{round(ctx / 1024)}K"
+    return str(ctx)
+
+
+def _pick_context(contexts: list[Any], hw: dict[str, Any], compat: str) -> int:
+    parsed = sorted({int(c) for c in contexts if _safe_float(c, 0) > 0})
+    vram = float(hw.get("vram_gb") or 0.0)
+    ram = float(hw.get("ram_gb") or 0.0)
+    has_gpu = int(hw.get("gpu_count") or 0) > 0 and vram > 0
+
+    if not has_gpu or compat == "slower" or ram < 24.0:
+        target = 32768
+    elif vram >= 70.0 and ram >= 96.0:
+        target = 262144
+    elif vram >= 22.0 and ram >= 44.0:
+        target = 131072
+    elif vram >= 14.0 and ram >= 28.0:
+        target = 65536
+    else:
+        target = 32768
+
+    if not parsed:
+        return target
+    le = [c for c in parsed if c <= target]
+    return le[-1] if le else parsed[0]
+
+
+def _build_params_for_catalog_model(
+    model_row: dict[str, Any],
+    hw: dict[str, Any],
+    compat: str,
+) -> tuple[dict[str, Any], list[str]]:
+    """Construct validated Strata launch params dynamically for any catalog model & family."""
+    family = str(model_row.get("family") or "").strip()
+    model = str(model_row.get("model") or "").strip()
+    meta = model_row.get("meta") if isinstance(model_row.get("meta"), dict) else {}
+    has_images = bool(model_row.get("images") or meta.get("images"))
+    contexts = model_row.get("contexts") or []
+
+    vram = float(hw.get("vram_gb") or 0.0)
+    ram = float(hw.get("ram_gb") or 0.0)
+    gpu_count = int(hw.get("gpu_count") or 0)
+    has_gpu = gpu_count > 0 and vram > 0
+    notes: list[str] = []
+
+    ctx = _pick_context(contexts, hw, compat)
+    if not has_gpu or ram < 20.0 or compat == "tight":
+        kv = "q4_0"
+    elif family == "inkling-2-mini" and vram >= 12.0:
+        kv = "fp8"
+    else:
+        kv = "int8"
+
+    if family in ("hy4-flash", "ling-3.2-air", "deepseek41", "glimmer") or not has_gpu or compat != "compatible":
+        parallel = "1"
+    elif vram >= 72.0 and ram >= 96.0:
+        parallel = "4"
+    elif vram >= 22.0 and ram >= 48.0:
+        parallel = "2"
+    else:
+        parallel = "1"
+
+    tune = "skip"
+    if has_gpu and compat == "compatible":
+        tune = "thorough" if vram >= 72.0 else "quick"
+
+    params: dict[str, Any] = {
+        "family": family,
+        "model": model,
+        "context": str(ctx),
+        "kv": kv,
+        "parallel": parallel,
+        "tune": tune,
+    }
+
+    # Vision handling per Strata 0.2.41 family rules
+    if has_images:
+        if not has_gpu or (ram > 0 and ram < 18.0):
+            params["vision"] = "off"
+            if has_gpu:
+                notes.append("RAM thấp (<18 GB): tắt Vision (--vision off)")
+        elif family == "nemochonk":
+            params["vision"] = "on" if vram >= 40.0 else "cpu"
+            if vram < 40.0:
+                notes.append(f"NemoChonk VRAM {vram:.0f}G < 40G: Vision chạy CPU")
+        elif family in ("deepseek41", "glimmer"):
+            params["vision"] = "gpu" if vram >= 24.0 else "cpu"
+            if vram < 24.0:
+                notes.append(f"VRAM {vram:.0f}G < 24G: Vision chạy CPU")
+        else:
+            params["vision"] = "on" if vram >= 23.0 else "cpu"
+            if vram < 23.0:
+                notes.append(f"VRAM {vram:.0f}G < 23G: Vision chạy CPU")
+
+    # Family-specific acceleration, drafting, effort, PLE, tier, and budget options
+    if family == "qwen4-35b-a3b":
+        is_named_ple = model in ("Compact", "Balanced", "Ultra")
+        if is_named_ple:
+            if ram >= 56.0 and vram >= 22.0 and model != "Compact":
+                params["ple"] = "q8"
+                notes.append("RAM/VRAM đủ lớn: bật --ple q8")
+            else:
+                params["ple"] = "q4"
+        params["effort"] = "xhigh" if vram >= 70.0 else ("high" if vram >= 20.0 else "low")
+        params["loop"] = "off"
+        if has_gpu and vram >= 12.0 and compat != "slower":
+            params["drafting"] = "mtp"
+            params["mtp"] = "on"
+        elif has_gpu:
+            params["drafting"] = "auto"
+            params["mtp"] = "auto"
+        else:
+            params["drafting"] = "off"
+            params["mtp"] = "off"
+        if vram >= 22.0 and compat == "compatible":
+            params["extra_sets"] = ["prefill=65536"]
+        elif not has_gpu:
+            params["extra_sets"] = ["STRATA_PIN_BY_NEED=1"]
+    elif family == "deepseek41":
+        params["drafting"] = "auto"
+        params["mtp"] = "auto"
+        spill = _safe_float(model_row.get("spill_gb"), 0.0)
+        if spill > 0:
+            notes.append(f"Hybrid RAM+SSD spill (~{spill:.1f} GB); Engram stream trực tiếp từ SSD")
+    elif family == "nemochonk":
+        params["drafting"] = "auto" if has_gpu else "off"
+    elif family == "glimmer":
+        if has_gpu and vram >= 12.0 and parallel == "1":
+            params["drafting"] = "dflash2"
+            params["draft_vocab"] = "en"
+        else:
+            params["drafting"] = "auto" if has_gpu else "off"
+    elif family == "inkling-2-mini":
+        if has_gpu and vram >= 12.0:
+            params["drafting"] = "dflash2"
+            params["draft_vocab"] = "en"
+        else:
+            params["drafting"] = "auto" if has_gpu else "off"
+    elif family == "ling-3.2-air":
+        v_budget = max(8.0, round(vram - 4.0, 1)) if vram >= 12.0 else max(0.0, round(vram * 0.8, 1))
+        r_budget = max(12.0, round(ram - 8.0, 1)) if ram >= 20.0 else max(4.0, round(ram * 0.75, 1))
+        if vram >= 88.0:
+            params["tier"] = "A"
+        elif vram + ram >= 96.0:
+            params["tier"] = "B"
+        else:
+            params["tier"] = "C"
+            params["turbo_ssd"] = True
+            notes.append("VRAM+RAM < 96 GB: tự chọn Tier C + --turbo-ssd")
+        params["vram_budget_gib"] = str(v_budget)
+        params["ram_budget_gib"] = str(r_budget)
+        params["thinking"] = "on"
+        params["mtp"] = "auto"
+        params["drafting"] = "auto"
+    elif family == "hy4-flash":
+        params["drafting"] = "auto"
+        if vram >= 30.0 and compat == "compatible":
+            params["extra_sets"] = ["prefill=65536"]
+    else:
+        # Generic fallback for qwen, swift, coder, unsloth, gyro, nvfp4, qwen36, ornith, and future families
+        if has_gpu and vram >= 12.0:
+            params["drafting"] = "auto"
+            params["draft_vocab"] = "en"
+        else:
+            params["drafting"] = "off"
+        if not has_gpu or ram < 24.0:
+            params["extra_sets"] = ["STRATA_PIN_BY_NEED=1"]
+        elif vram >= 72.0 and compat == "compatible":
+            params["extra_sets"] = ["prefill=65536", "STRATA_PIN_BY_NEED=1"]
+
+    if gpu_count > 1:
+        params["split_engine"] = "auto"
+        notes.append(f"Multi-GPU ({gpu_count}x): bật --split-engine auto")
+
+    return params, notes
+
+
+def _map_strata_verdict(raw_verdict: str) -> str:
+    v = (raw_verdict or "").strip().lower()
+    if v in ("fits", "compatible", "recommended"):
+        return "compatible"
+    if v == "tight":
+        return "tight"
+    if v in ("slower", "spill"):
+        return "slower"
+    return "incompatible"
+
+
+def _score_catalog_preset(
+    model_row: dict[str, Any],
+    compat: str,
+    hw: dict[str, Any],
+    installed_pairs: set[tuple[str, str]],
+) -> float:
+    family = str(model_row.get("family") or "").strip().lower()
+    model = str(model_row.get("model") or "").strip().lower()
+    meta = model_row.get("meta") if isinstance(model_row.get("meta"), dict) else {}
+
+    base_map = {"compatible": 100.0, "tight": 55.0, "slower": 15.0, "incompatible": -500.0}
+    score = base_map.get(compat, -500.0)
+
+    if model_row.get("recommended"):
+        score += 24.0
+    if model_row.get("installed") or (family, model) in installed_pairs:
+        score += 20.0
+    if model_row.get("experimental") or meta.get("experimental"):
+        score -= 15.0
+    if "chips" in model or "abliterated" in str(model_row.get("about") or "").lower():
+        score -= 4.0
+
+    vram = float(hw.get("vram_gb") or 0.0)
+    ram = float(hw.get("ram_gb") or 0.0)
+    mem_gb = _safe_float(model_row.get("memory_gb") or meta.get("memory_gb"), 0.0)
+    dl_gb = _safe_float(model_row.get("download_gb"), 0.0)
+    spill_gb = _safe_float(model_row.get("spill_gb"), 0.0)
+    disk_need_gb = _safe_float(model_row.get("disk_need_gb"), 0.0)
+
+    if compat != "incompatible":
+        score -= min(45.0, spill_gb * 0.55)
+        # Prefer richer builds that comfortably fit this GPU+RAM envelope
+        effective_budget = max(mem_gb, 0.1)
+        if compat == "compatible":
+            capacity = max(vram + max(0.0, ram - 10.0), 12.0)
+            if vram >= 12.0 and mem_gb <= vram * 0.92:
+                # Modest full-GPU residency bonus (great for Glimmer / Inkling without crowding out Ultra MoEs)
+                score += 8.0 + min(8.0, mem_gb * 0.25)
+            else:
+                util_ratio = min(1.0, effective_budget / capacity)
+                score += 10.0 + util_ratio * 18.0
+        elif compat == "slower":
+            # Among spilling/slower builds (e.g. DeepSeek-V4.1-Flash-1214), favor smaller spill/download
+            score -= min(20.0, dl_gb * 0.04)
+
+        # Avoid selecting tiny/compact quants when higher quality cleanly fits
+        if "compact" in model or "iq1_" in model or "iq2_xs" in model:
+            score -= 6.0
+        elif any(tag in model for tag in ("ultra", "ud-q4", "sq-20", "sq-64")):
+            score += 10.0
+        elif any(tag in model for tag in ("q4_k", "q5_k", "nvfp4", "balanced")):
+            score += 6.0
+        elif "bf16" in model:
+            score -= 3.0 if vram < 70.0 else 0.0
+        if "nvfp4" in model and hw.get("sm_arch") == "sm_120":
+            score += 8.0
+
+        # Light family priority bonus for auto-recommended hero selection (doesn't suppress other families)
+        fam_bonus = {
+            "qwen4-35b-a3b": 10.0,
+            "nemochonk": 6.0,
+            "glimmer": 6.0,
+            "inkling-2-mini": 7.0 if vram <= 16.0 else 4.0,
+            "coder": 5.0,
+            "unsloth": 8.0 if vram >= 70.0 else 4.0,
+            "qwen": 4.0,
+            "deepseek41": 2.0,
+            "ling-3.2-air": 2.0,
+            "hy4-flash": 3.0,
+        }
+        score += fam_bonus.get(family, 1.0)
+        if hw.get("on_colab") and dl_gb <= 120.0:
+            score += 6.0
+    else:
+        score -= min(120.0, disk_need_gb * 0.5)
+
+    return round(score, 2)
+
+
+def _catalog_model_to_preset(
+    model_row: dict[str, Any],
+    family_info: dict[str, Any],
+    hw: dict[str, Any],
+    installed_pairs: set[tuple[str, str]],
+) -> dict[str, Any]:
+    family = str(model_row.get("family") or "").strip()
+    model = str(model_row.get("model") or "").strip()
+    fam_title = str(family_info.get("title") or model_row.get("family_title") or family).strip()
+    meta = model_row.get("meta") if isinstance(model_row.get("meta"), dict) else {}
+
+    raw_verdict = str(model_row.get("verdict") or "incompatible").strip().lower()
+    compat = _map_strata_verdict(raw_verdict)
+    params, notes = _build_params_for_catalog_model(model_row, hw, compat)
+
+    need_vram = round(_safe_float(model_row.get("need_vram_gb"), 0.0), 1)
+    need_ram = round(_safe_float(model_row.get("need_ram_gb"), 0.0), 1)
+    ram_meta = round(_safe_float(meta.get("ram_needed_gb"), 0.0), 1)
+    dl_gb = round(_safe_float(model_row.get("download_gb"), 0.0), 1)
+    spill_gb = round(_safe_float(model_row.get("spill_gb"), 0.0), 1)
+    disk_need_gb = round(_safe_float(model_row.get("disk_need_gb"), 0.0), 1)
+    mem_gb = round(_safe_float(model_row.get("memory_gb") or meta.get("memory_gb"), 0.0), 1)
+    contexts = model_row.get("contexts") or []
+    max_ctx = max((int(c) for c in contexts if _safe_float(c, 0) > 0), default=int(params["context"]))
+    has_images = bool(model_row.get("images") or meta.get("images"))
+    is_installed = bool(model_row.get("installed") or (family.lower(), model.lower()) in installed_pairs)
+
+    colab_ready = bool(
+        dl_gb <= 210.0
+        and need_vram <= 80.0
+        and max(need_ram, 0.0) <= 155.0
+        and raw_verdict != "disk"
+    )
+
+    reasons: list[str] = []
+    if is_installed:
+        reasons.append("Đã tải sẵn trên ổ đĩa")
+    words = str(model_row.get("words") or "").strip()
+    if raw_verdict == "fits":
+        if need_vram > 0 and need_ram == 0:
+            reasons.append(f"Chạy gọn trong VRAM (~{need_vram:.1f} GB)")
+        else:
+            reasons.append(words.capitalize() if words else "Phù hợp phần cứng hiện tại")
+    elif raw_verdict == "disk":
+        if disk_need_gb > 0:
+            reasons.append(f"Thiếu dung lượng ổ đĩa (cần ~{disk_need_gb:.1f} GB trống)")
+        else:
+            reasons.append(words or "Không đủ ổ đĩa trống")
+    elif words:
+        reasons.append(words.capitalize())
+    if spill_gb > 0 and not any("spill" in r.lower() for r in notes):
+        reasons.append(f"Spill SSD ~{spill_gb:.1f} GB")
+    reasons.extend(notes)
+
+    tags = [family, model.lower(), compat]
+    if has_images:
+        tags.append("vision")
+    if is_installed:
+        tags.append("installed")
+    if colab_ready:
+        tags.append("colab")
+    if max_ctx >= 1048576:
+        tags.append("1m")
+    elif max_ctx >= 524288:
+        tags.append("512k")
+    elif max_ctx >= 262144:
+        tags.append("256k")
+    if params.get("drafting") and params["drafting"] != "off":
+        tags.append(str(params["drafting"]))
+
+    about = str(model_row.get("about") or meta.get("about") or family_info.get("about") or "").strip()
+    tier_parts = [f"DL {dl_gb:.1f} GB"]
+    if mem_gb > 0:
+        tier_parts.append(f"Model {mem_gb:.1f} GB")
+    tier_parts.append(f"Max {_format_ctx_short(max_ctx)}")
+
+    return {
+        "id": f"cat:{family}:{model}",
+        "name": f"{fam_title} — {model}",
+        "family": family,
+        "family_title": fam_title,
+        "tier_label": " • ".join(tier_parts),
+        "category": "vision" if has_images else "general",
+        "summary": about or f"Cấu hình tự động cho {fam_title} ({model}) từ catalog Strata.",
+        "tags": tags,
+        "colab_ready": colab_ready,
+        "installed": is_installed,
+        "verdict": raw_verdict,
+        "requirements": {
+            "min_vram_gb": need_vram,
+            "ideal_vram_gb": need_vram or mem_gb,
+            "min_ram_gb": need_ram or ram_meta,
+            "ideal_ram_gb": ram_meta or need_ram,
+            "min_disk_gb": round(disk_need_gb or dl_gb, 1),
+            "download_gb": dl_gb,
+            "spill_gb": spill_gb,
+            "requires_gpu": False,
+        },
+        "compat": compat,
+        "compat_reason": " • ".join(reasons) or "Được tính tự động bởi Strata Catalog",
+        "score": _score_catalog_preset(model_row, compat, hw, installed_pairs),
+        "params": params,
+    }
+
+
+def _apply_preset_filters(
+    evaluated: list[dict[str, Any]],
+    *,
+    compat_filter: str = "usable",
+    family_filter: str = "",
+    colab_only: bool = False,
+    best_per_family: bool = False,
+    search: str = "",
+) -> list[dict[str, Any]]:
+    cf = (compat_filter or "all").strip().lower()
+    ff = (family_filter or "").strip().lower()
+    q = (search or "").strip().lower()
+
+    matched: list[dict[str, Any]] = []
+    for item in evaluated:
+        c = item["compat"]
+        if cf == "recommended" and c != "recommended":
+            continue
+        if cf == "compatible" and c not in ("recommended", "compatible"):
+            continue
+        if cf == "usable" and c not in ("recommended", "compatible", "tight", "slower"):
+            continue
+        if cf == "tight" and c != "tight":
+            continue
+        if cf == "slower" and c != "slower":
+            continue
+        if cf == "incompatible" and c != "incompatible":
+            continue
+        if colab_only and not item.get("colab_ready"):
+            continue
+        fam = str(item.get("family") or (item.get("params") or {}).get("family") or "").lower()
+        if ff and fam != ff:
+            continue
+        if q:
+            hay = " ".join(
+                [
+                    str(item.get("id") or ""),
+                    str(item.get("name") or ""),
+                    str(item.get("family_title") or ""),
+                    str(item.get("tier_label") or ""),
+                    str(item.get("category") or ""),
+                    str(item.get("summary") or ""),
+                    " ".join(str(t) for t in (item.get("tags") or [])),
+                    fam,
+                    str((item.get("params") or {}).get("model") or ""),
+                ]
+            ).lower()
+            if q not in hay:
+                continue
+        matched.append(item)
+
+    if best_per_family and not ff:
+        picked: list[dict[str, Any]] = []
+        seen_families: set[str] = set()
+        for item in matched:
+            fam = str(item.get("family") or (item.get("params") or {}).get("family") or "").lower()
+            is_variant = bool(item.get("is_variant"))
+            if is_variant:
+                picked.append(item)
+                continue
+            if fam not in seen_families:
+                seen_families.add(fam)
+                picked.append(item)
+        return picked
+
+    return matched
+
+
+def evaluate_catalog_presets(
+    catalog_data: dict[str, Any],
+    system_info: dict[str, Any] | None = None,
+    *,
+    simulate_vram_gb: float | None = None,
+    simulate_ram_gb: float | None = None,
+    simulate_disk_gb: float | None = None,
+    simulate_arch: str | None = None,
+    simulate_gpu_count: int | None = None,
+    simulate_platform: str | None = None,
+    installed_configs: list[Any] | None = None,
+    compat_filter: str = "usable",
+    family_filter: str = "",
+    colab_only: bool = False,
+    best_per_family: bool = True,
+    search: str = "",
+) -> dict[str, Any]:
+    """Dynamically build Auto Setup presets from the live Strata catalog for ALL supported families."""
+    hw = _extract_hardware_metrics(
+        system_info,
+        simulate_vram_gb=simulate_vram_gb,
+        simulate_ram_gb=simulate_ram_gb,
+        simulate_disk_gb=simulate_disk_gb,
+        simulate_arch=simulate_arch,
+        simulate_gpu_count=simulate_gpu_count,
+        simulate_platform=simulate_platform,
+    )
+
+    installed_pairs: set[tuple[str, str]] = set()
+    for item in installed_configs or []:
+        if isinstance(item, dict):
+            f = str(item.get("family") or "").strip().lower()
+            m = str(item.get("model") or "").strip().lower()
+            if f and m:
+                installed_pairs.add((f, m))
+
+    fam_map: dict[str, dict[str, Any]] = {}
+    for finfo in catalog_data.get("families") or []:
+        if isinstance(finfo, dict):
+            fid = str(finfo.get("id") or finfo.get("family") or "").strip()
+            if fid:
+                fam_map[fid] = finfo
+
+    evaluated: list[dict[str, Any]] = []
+    for row in catalog_data.get("models") or []:
+        if not isinstance(row, dict):
+            continue
+        fid = str(row.get("family") or "").strip()
+        model = str(row.get("model") or "").strip()
+        if not fid or not model or row.get("custom"):
+            continue
+        finfo = fam_map.get(fid, {"id": fid, "title": row.get("family_title") or fid})
+        evaluated.append(_catalog_model_to_preset(row, finfo, hw, installed_pairs))
+
+    rank_order = {"recommended": 0, "compatible": 1, "tight": 2, "slower": 3, "incompatible": 4}
+    evaluated.sort(key=lambda x: (rank_order.get(x["compat"], 9), -x["score"]))
+
+    # Optional companion Deep Loop preset for best runnable Qwen4-35B-A3B build
+    best_qwen4 = next(
+        (
+            item
+            for item in evaluated
+            if item.get("family") == "qwen4-35b-a3b" and item["compat"] in ("compatible", "tight")
+        ),
+        None,
+    )
+    if best_qwen4 is not None and hw["gpu_count"] > 0 and hw["vram_gb"] >= 16.0:
+        dl_params = copy.deepcopy(best_qwen4["params"])
+        dl_params["loop"] = "on"
+        dl_params["effort"] = "xhigh" if hw["vram_gb"] >= 24.0 else "high"
+        if hw["vram_gb"] >= 24.0:
+            dl_params["extra_sets"] = ["prefill=65536"]
+        dl_item = copy.deepcopy(best_qwen4)
+        dl_item["id"] = f"{best_qwen4['id']}:deep-loop"
+        dl_item["name"] = f"{best_qwen4['name']} — Deep Loop"
+        dl_item["category"] = "reasoning"
+        dl_item["is_variant"] = True
+        dl_item["tags"] = [*best_qwen4["tags"], "loop", "reasoning"]
+        dl_item["summary"] = "Biến thể suy luận sâu (--loop on, effort cao) tự động tạo cho bản Qwen4-35B-A3B tốt nhất trên GPU hiện tại."
+        dl_item["compat_reason"] = f"Deep Loop variant • {best_qwen4['compat_reason']}"
+        dl_item["score"] = round(best_qwen4["score"] - 0.5, 2)
+        dl_item["params"] = dl_params
+        evaluated.append(dl_item)
+
+    # Promote top compatible (or tight, then slower fallback) preset to recommended
+    best_idx = None
+    best_key = (99, 1e9)
+    for idx, item in enumerate(evaluated):
+        if item.get("is_variant"):
+            continue
+        c = item["compat"]
+        if c == "incompatible":
+            continue
+        key = (rank_order.get(c, 9), -item["score"])
+        if key < best_key:
+            best_key = key
+            best_idx = idx
+
+    auto_preset_id: str | None = None
+    if best_idx is not None:
+        evaluated[best_idx]["compat"] = "recommended"
+        auto_preset_id = evaluated[best_idx]["id"]
+
+    evaluated.sort(key=lambda x: (rank_order.get(x["compat"], 9), -x["score"]))
+
+    # Build dynamic family summary list from live catalog
+    fam_stats: dict[str, dict[str, Any]] = {}
+    for item in evaluated:
+        if item.get("is_variant"):
+            continue
+        fid = str(item.get("family") or "").strip()
+        if not fid:
+            continue
+        st = fam_stats.setdefault(
+            fid,
+            {
+                "id": fid,
+                "title": str(item.get("family_title") or fid),
+                "total": 0,
+                "usable_count": 0,
+                "best_compat": "incompatible",
+                "best_preset_id": item["id"],
+                "best_model": str((item.get("params") or {}).get("model") or ""),
+                "images": "vision" in (item.get("tags") or []),
+            },
+        )
+        st["total"] += 1
+        if item["compat"] in ("recommended", "compatible", "tight", "slower"):
+            st["usable_count"] += 1
+        if rank_order.get(item["compat"], 9) < rank_order.get(st["best_compat"], 9):
+            st["best_compat"] = item["compat"]
+            st["best_preset_id"] = item["id"]
+            st["best_model"] = str((item.get("params") or {}).get("model") or "")
+
+    families = sorted(
+        fam_stats.values(),
+        key=lambda f: (rank_order.get(f["best_compat"], 9), -f["usable_count"], f["title"].lower()),
+    )
+
+    filtered = _apply_preset_filters(
+        evaluated,
+        compat_filter=compat_filter,
+        family_filter=family_filter,
+        colab_only=colab_only,
+        best_per_family=best_per_family,
+        search=search,
+    )
+    usable_count = sum(1 for item in evaluated if not item.get("is_variant") and item["compat"] != "incompatible")
+
+    return {
+        "schema_version": 2,
+        "source": "strata_catalog",
+        "hardware": hw,
+        "auto_preset_id": auto_preset_id,
+        "total_presets": sum(1 for item in evaluated if not item.get("is_variant")),
+        "usable_count": usable_count,
+        "filtered_count": len(filtered),
+        "families": families,
+        "presets": filtered,
+        "hardware_profiles": HARDWARE_PROFILES,
     }
 
 
@@ -881,9 +1553,10 @@ def evaluate_presets(
     compat_filter: str = "all",
     family_filter: str = "",
     colab_only: bool = False,
+    best_per_family: bool = False,
     search: str = "",
 ) -> dict[str, Any]:
-    """Evaluate all built-in presets against real or simulated hardware and rank compatibility."""
+    """Evaluate all built-in fallback presets against real or simulated hardware and rank compatibility."""
     hw = _extract_hardware_metrics(
         system_info,
         simulate_vram_gb=simulate_vram_gb,
@@ -929,7 +1602,6 @@ def evaluate_presets(
             reasons.append("Cần NVIDIA/CUDA GPU")
             score -= 500
         elif has_gpu and not requires_gpu:
-            # CPU-only preset on a GPU machine
             compat = "compatible"
             reasons.append("Preset CPU-only (máy đang có GPU, nên chọn preset GPU để nhanh hơn)")
             score -= 40
@@ -963,17 +1635,14 @@ def evaluate_presets(
             reasons.append(f"Ổ trống {disk_free:.1f} GB < đề xuất {min_disk:.0f} GB")
             score -= 25
 
-        # Score how tightly this preset's sweet-spot matches actual VRAM + RAM
         if compat in ("compatible", "tight"):
             if min_vram <= vram <= max_ideal_vram and (ram == 0 or min_ram <= ram <= max_ideal_ram):
                 score += 45.0
-                # Extra closeness score toward ideal_vram
                 score += max(0.0, 20.0 - abs(vram - ideal_vram) * 1.8)
                 if ram > 0:
                     score += max(0.0, 12.0 - abs(ram - ideal_ram) * 0.3)
             elif vram >= ideal_vram and ram >= ideal_ram:
                 score += 22.0
-                # Avoid wasting huge GPUs on tiny 10GB models
                 over_vram = max(0.0, vram - max_ideal_vram)
                 score -= min(28.0, over_vram * 0.6)
             else:
@@ -997,6 +1666,8 @@ def evaluate_presets(
             {
                 "id": p["id"],
                 "name": p["name"],
+                "family": str(params.get("family") or ""),
+                "family_title": str(params.get("family") or ""),
                 "tier_label": p["tier_label"],
                 "category": p["category"],
                 "summary": p["summary"],
@@ -1017,7 +1688,6 @@ def evaluate_presets(
             }
         )
 
-    # Pick highest-scoring compatible (or tight fallback) preset and tag it `recommended`
     best_idx = None
     best_score = -1e9
     for idx, item in enumerate(evaluated):
@@ -1035,54 +1705,56 @@ def evaluate_presets(
         evaluated[best_idx]["compat"] = "recommended"
         auto_preset_id = evaluated[best_idx]["id"]
 
-    # Sort: recommended -> compatible -> tight -> incompatible, then score desc
-    rank_order = {"recommended": 0, "compatible": 1, "tight": 2, "incompatible": 3}
+    rank_order = {"recommended": 0, "compatible": 1, "tight": 2, "slower": 3, "incompatible": 4}
     evaluated.sort(key=lambda x: (rank_order.get(x["compat"], 9), -x["score"]))
 
-    # Apply requested filters
-    cf = (compat_filter or "all").strip().lower()
-    ff = (family_filter or "").strip().lower()
-    q = (search or "").strip().lower()
-    filtered: list[dict[str, Any]] = []
+    fam_stats: dict[str, dict[str, Any]] = {}
     for item in evaluated:
-        c = item["compat"]
-        if cf == "recommended" and c != "recommended":
+        fid = str(item.get("family") or "").strip()
+        if not fid:
             continue
-        if cf == "compatible" and c not in ("recommended", "compatible"):
-            continue
-        if cf == "usable" and c not in ("recommended", "compatible", "tight"):
-            continue
-        if cf == "tight" and c != "tight":
-            continue
-        if cf == "incompatible" and c != "incompatible":
-            continue
-        if colab_only and not item["colab_ready"]:
-            continue
-        if ff and str(item["params"].get("family") or "").lower() != ff:
-            continue
-        if q:
-            hay = " ".join(
-                [
-                    item["id"],
-                    item["name"],
-                    item["tier_label"],
-                    item["category"],
-                    item["summary"],
-                    " ".join(item["tags"]),
-                    str(item["params"].get("family") or ""),
-                    str(item["params"].get("model") or ""),
-                ]
-            ).lower()
-            if q not in hay:
-                continue
-        filtered.append(item)
+        st = fam_stats.setdefault(
+            fid,
+            {
+                "id": fid,
+                "title": fid,
+                "total": 0,
+                "usable_count": 0,
+                "best_compat": "incompatible",
+                "best_preset_id": item["id"],
+                "best_model": str((item.get("params") or {}).get("model") or ""),
+            },
+        )
+        st["total"] += 1
+        if item["compat"] in ("recommended", "compatible", "tight", "slower"):
+            st["usable_count"] += 1
+        if rank_order.get(item["compat"], 9) < rank_order.get(st["best_compat"], 9):
+            st["best_compat"] = item["compat"]
+            st["best_preset_id"] = item["id"]
+            st["best_model"] = str((item.get("params") or {}).get("model") or "")
+
+    filtered = _apply_preset_filters(
+        evaluated,
+        compat_filter=compat_filter,
+        family_filter=family_filter,
+        colab_only=colab_only,
+        best_per_family=best_per_family,
+        search=search,
+    )
+    usable_count = sum(1 for item in evaluated if item["compat"] != "incompatible")
 
     return {
-        "schema_version": 1,
+        "schema_version": 2,
+        "source": "builtin_fallback",
         "hardware": hw,
         "auto_preset_id": auto_preset_id,
         "total_presets": len(evaluated),
+        "usable_count": usable_count,
         "filtered_count": len(filtered),
+        "families": sorted(
+            fam_stats.values(),
+            key=lambda f: (rank_order.get(f["best_compat"], 9), -f["usable_count"], f["id"]),
+        ),
         "presets": filtered,
         "hardware_profiles": HARDWARE_PROFILES,
     }
@@ -1091,9 +1763,19 @@ def evaluate_presets(
 def resolve_preset_by_id(
     preset_id: str,
     system_info: dict[str, Any] | None = None,
+    *,
+    catalog_data: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Resolve a preset by id (or best match if 'auto'), returning adapted params."""
-    res = evaluate_presets(system_info)
+    if catalog_data and catalog_data.get("models"):
+        res = evaluate_catalog_presets(
+            catalog_data,
+            system_info,
+            compat_filter="all",
+            best_per_family=False,
+        )
+    else:
+        res = evaluate_presets(system_info, compat_filter="all", best_per_family=False)
     target = (preset_id or "").strip().lower()
     if not target or target == "auto":
         target = str(res.get("auto_preset_id") or "").lower()

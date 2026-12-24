@@ -387,32 +387,17 @@ class ControlApp:
 
         mock_hw: dict[str, Any] | None = None
         if sim_vram or sim_ram:
+            from .preset_catalog import build_mock_hw
+
             vram_val = float(sim_vram or 24.0)
             ram_val = float(sim_ram or 64.0)
-            arch_val = sim_arch or ("sm_120" if vram_val >= 30 else ("sm_89" if vram_val >= 20 else "sm_75"))
             disk_val = float(sim_disk) if sim_disk else detect_storage(self.config)["free_gb"]
-            mock_hw = {
-                "os": "Linux 6.8",
-                "machine": "x86_64",
-                "ram_gb": ram_val,
-                "cpu": {"name": "Simulated x86_64 CPU", "cores": 16, "threads": 32, "avx2": True, "avx512": False},
-                "gpus": [
-                    {
-                        "vendor": "nvidia",
-                        "index": 0,
-                        "name": f"Simulated NVIDIA GPU ({vram_val:.0f} GB)",
-                        "vram_gb": vram_val,
-                        "arch": arch_val,
-                        "usable": True,
-                        "driver": "580.65",
-                    }
-                ]
-                if vram_val > 0
-                else [],
-                "engine_vendor": "nvidia" if vram_val > 0 else None,
-                "nvidia_smi": vram_val > 0,
-                "disk_free_gb": disk_val,
-            }
+            mock_hw = build_mock_hw(
+                vram_gb=vram_val,
+                ram_gb=ram_val,
+                disk_free_gb=disk_val,
+                arch=sim_arch,
+            )
 
         try:
             catalog = await self.manager.get_catalog(force_refresh=refresh, mock_hw=mock_hw)
@@ -600,9 +585,10 @@ class ControlApp:
             except ValueError:
                 return None
 
-        compat = request.query.get("compat", "all").strip() or "all"
+        compat = request.query.get("compat", "usable").strip() or "usable"
         family = request.query.get("family", "").strip()
         colab_only = request.query.get("colab_only", "0").strip().lower() in ("1", "true", "yes")
+        best_per_family = request.query.get("best_per_family", "1").strip().lower() not in ("0", "false", "no")
         search = request.query.get("q", "").strip()
         sim_arch = request.query.get("simulate_arch", "").strip() or None
         sim_platform = request.query.get("simulate_platform", "").strip() or None
@@ -618,6 +604,7 @@ class ControlApp:
                 compat=compat,
                 family=family,
                 colab_only=colab_only,
+                best_per_family=best_per_family,
                 search=search,
             )
             return web.json_response({"ok": True, **data})

@@ -1651,6 +1651,10 @@ else:
             "strata-hy4",
             "strata-inkling",
             "strata-ling32",
+            "strata-dsv41",
+            "strata-glimmer",
+            "strata-nemochonk",
+            "strata-vision",
         )
         for proc in psutil.process_iter(["pid", "name", "cmdline"]):
             try:
@@ -1665,7 +1669,16 @@ else:
                 is_strata_proc = (
                     pid in gpu_pids
                     or any(m in cmd_str for m in markers)
-                    or name in ("strata", "strata-hy4", "strata-inkling", "strata-ling32")
+                    or name in (
+                        "strata",
+                        "strata-hy4",
+                        "strata-inkling",
+                        "strata-ling32",
+                        "strata-dsv41",
+                        "strata-glimmer",
+                        "strata-nemochonk",
+                        "strata-vision",
+                    )
                     or (("strata.py" in cmd_str or "/bin/strata" in cmd_str) and ("serve" in cmd_str or "runtime" in cmd_str or "launch" in cmd_str))
                 )
                 if is_strata_proc:
@@ -1845,13 +1858,15 @@ else:
         simulate_arch: str | None = None,
         simulate_gpu_count: int | None = None,
         simulate_platform: str | None = None,
-        compat: str = "all",
+        compat: str = "usable",
         family: str = "",
         colab_only: bool = False,
+        best_per_family: bool = True,
         search: str = "",
+        force_fallback: bool = False,
     ) -> dict[str, Any]:
-        """Evaluate hardware-tailored preset list against live or simulated GPU/RAM/Disk."""
-        from .preset_catalog import evaluate_presets
+        """Evaluate hardware-tailored presets dynamically from live Strata catalog (with builtin fallback)."""
+        from .preset_catalog import build_mock_hw, evaluate_catalog_presets, evaluate_presets
 
         sys_info = await collect_system_info(self.config, include_engine=False)
         installed_configs: list[Any] = []
@@ -1860,6 +1875,56 @@ else:
             installed_configs = list(installed_data.get("strata_configs") or [])
         except Exception:
             installed_configs = []
+
+        if not force_fallback and self.config.strata_bin.exists():
+            is_sim = any(
+                v is not None
+                for v in (simulate_vram_gb, simulate_ram_gb, simulate_disk_gb, simulate_gpu_count)
+            )
+            mock_hw: dict[str, Any] | None = None
+            if is_sim:
+                gpu_info = sys_info.get("gpu") or {}
+                mem_info = sys_info.get("memory") or {}
+                vram_val = float(
+                    simulate_vram_gb
+                    if simulate_vram_gb is not None
+                    else (gpu_info.get("total_vram_gb") or 0.0)
+                )
+                ram_val = float(
+                    simulate_ram_gb
+                    if simulate_ram_gb is not None
+                    else (mem_info.get("total_gb") or 0.0)
+                )
+                disk_val = float(simulate_disk_gb if simulate_disk_gb is not None else 500.0)
+                mock_hw = build_mock_hw(
+                    vram_gb=vram_val,
+                    ram_gb=ram_val,
+                    disk_free_gb=disk_val,
+                    arch=simulate_arch or "",
+                    gpu_count=simulate_gpu_count,
+                )
+            try:
+                catalog_data = await self.get_catalog(mock_hw=mock_hw)
+                if catalog_data and (catalog_data.get("models") or []):
+                    cat_installed = catalog_data.get("installed_configs") or installed_configs
+                    return evaluate_catalog_presets(
+                        catalog_data,
+                        sys_info,
+                        simulate_vram_gb=simulate_vram_gb,
+                        simulate_ram_gb=simulate_ram_gb,
+                        simulate_disk_gb=simulate_disk_gb,
+                        simulate_arch=simulate_arch,
+                        simulate_gpu_count=simulate_gpu_count,
+                        simulate_platform=simulate_platform,
+                        installed_configs=cat_installed,
+                        compat_filter=compat,
+                        family_filter=family,
+                        colab_only=colab_only,
+                        best_per_family=best_per_family,
+                        search=search,
+                    )
+            except Exception as exc:
+                self._emit_log("control", f"Dynamic catalog preset fallback to builtin: {exc}")
 
         return evaluate_presets(
             sys_info,
@@ -1873,6 +1938,7 @@ else:
             compat_filter=compat,
             family_filter=family,
             colab_only=colab_only,
+            best_per_family=best_per_family,
             search=search,
         )
 
@@ -1898,9 +1964,11 @@ else:
             simulate_gpu_count=simulate_gpu_count,
             simulate_platform=simulate_platform,
             compat="all",
+            best_per_family=False,
         )
         presets = evaluated.get("presets") or []
-        target = (preset_id or "").strip().lower()
+        raw_target = (preset_id or "").strip().lower()
+        target = raw_target
         if not target or target == "auto":
             target = str(evaluated.get("auto_preset_id") or "").lower()
 
@@ -1909,8 +1977,27 @@ else:
             if str(item.get("id") or "").lower() == target:
                 selected = item
                 break
+
+        # Backwards compatibility for legacy builtin preset IDs (e.g. PRESET_PROFILE env)
+        if selected is None and raw_target not in ("", "auto") and evaluated.get("source") == "strata_catalog":
+            fb = await self.get_hardware_presets(
+                simulate_vram_gb=simulate_vram_gb,
+                simulate_ram_gb=simulate_ram_gb,
+                simulate_disk_gb=simulate_disk_gb,
+                simulate_arch=simulate_arch,
+                simulate_gpu_count=simulate_gpu_count,
+                simulate_platform=simulate_platform,
+                compat="all",
+                best_per_family=False,
+                force_fallback=True,
+            )
+            for item in fb.get("presets") or []:
+                if str(item.get("id") or "").lower() == raw_target:
+                    selected = item
+                    break
+
         if selected is None:
-            if (preset_id or "").strip().lower() not in ("", "auto"):
+            if raw_target not in ("", "auto"):
                 raise ValueError(f"Unknown hardware preset: {preset_id}")
             selected = presets[0] if presets else None
 
@@ -1929,6 +2016,7 @@ else:
             "preset": selected,
             "auto_preset_id": evaluated.get("auto_preset_id"),
             "hardware": evaluated.get("hardware"),
+            "source": evaluated.get("source"),
             "params": params,
             "plan": plan_res,
         }

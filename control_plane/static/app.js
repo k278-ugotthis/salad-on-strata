@@ -10,7 +10,7 @@
     hwPresets: null,
     selectedPresetId: null,
     autoPopulatedOnce: false,
-    presetFilter: { compat: "all", family: "", colabOnly: false, search: "" },
+    presetFilter: { compat: "usable", family: "", colabOnly: false, bestPerFamily: true, search: "" },
     apiKey: { mode: "key", enabled: true, api_key: "" },
     filter: "all",
     search: "",
@@ -617,6 +617,33 @@
     return n >= 1024 ? `${Math.round(n / 1024)}K` : String(n);
   }
 
+  function _syncFamilyFilterOptions(families) {
+    const sel = $("#hw-preset-family-filter");
+    if (!sel || !Array.isArray(families) || !families.length) return;
+    const desired = state.presetFilter.family || sel.value || "";
+    const sig = families.map((f) => `${f.id}:${f.usable_count}:${f.total}`).join("|");
+    if (sel.dataset.sig === sig) {
+      if (sel.value !== desired) sel.value = desired;
+      return;
+    }
+    sel.dataset.sig = sig;
+    sel.innerHTML =
+      '<option value="">All families</option>' +
+      families
+        .map((f) => {
+          const title = f.title || f.id;
+          const cnt = f.total ? ` (${f.usable_count || 0}/${f.total})` : "";
+          return `<option value="${esc(f.id)}">${esc(title)}${esc(cnt)}</option>`;
+        })
+        .join("");
+    if (desired && families.some((f) => f.id === desired)) {
+      sel.value = desired;
+    } else {
+      sel.value = "";
+      state.presetFilter.family = "";
+    }
+  }
+
   function renderHardwarePresets() {
     const data = state.hwPresets;
     const grid = $("#hw-preset-grid");
@@ -627,14 +654,20 @@
       return;
     }
 
+    _syncFamilyFilterOptions(data.families);
+
     const hw = data.hardware || {};
-    const simTag = hw.simulated ? "Simulated" : "Detected";
-    const platTag = (hw.platform || "host").toUpperCase();
-    sub.textContent = `${simTag} (${platTag}): ${hw.vram_gb || 0} GB VRAM (${hw.gpu_count || 0} GPU) • ${hw.ram_gb || 0} GB RAM • ${hw.disk_free_gb || 0} GB Free — Showing ${data.filtered_count || 0}/${data.total_presets || 0}`;
+    const simTag = hw.simulated ? "Preview" : "Detected";
+    const fams = Array.isArray(data.families) ? data.families : [];
+    const runnableFams = fams.filter((f) => (f.usable_count || 0) > 0).length;
+    const srcTag = data.source === "strata_catalog" ? "Live Strata Catalog" : "Builtin Fallback";
+    const usableTotal = data.usable_count ?? data.filtered_count ?? 0;
+    const famText = fams.length ? ` • ${runnableFams}/${fams.length} families` : "";
+    sub.textContent = `${simTag}: ${hw.vram_gb || 0} GB VRAM • ${hw.ram_gb || 0} GB RAM • ${hw.disk_free_gb || 0} GB Free — ${usableTotal}/${data.total_presets || 0} runnable${famText} • Showing ${data.filtered_count || 0} (${srcTag})`;
 
     const presets = data.presets || [];
     if (!presets.length) {
-      grid.innerHTML = '<div class="muted small">No hardware presets match current filter.</div>';
+      grid.innerHTML = '<div class="muted small">No model presets match this filter on the current hardware. Try clicking "Show All" or unchecking filters.</div>';
       return;
     }
 
@@ -643,8 +676,10 @@
         const c = p.compat || "compatible";
         const isRec = c === "recommended";
         const isSel = state.selectedPresetId === p.id;
-        const badgeCls = isRec ? "recommended" : c === "compatible" ? "fits" : c === "tight" ? "tight" : "disk";
-        const badgeText = isRec ? "RECOMMENDED" : c === "compatible" ? "COMPATIBLE" : c === "tight" ? "TIGHT" : "INCOMPATIBLE";
+        const badgeCls =
+          isRec ? "recommended" : c === "compatible" ? "fits" : c === "tight" ? "tight" : c === "slower" ? "slower" : "disk";
+        const badgeText =
+          isRec ? "RECOMMENDED" : c === "compatible" ? "FITS" : c === "tight" ? "TIGHT" : c === "slower" ? "SLOWER / SPILL" : "DISK / NO FIT";
         const pr = p.params || {};
         const req = p.requirements || {};
 
@@ -668,17 +703,23 @@
           .filter(Boolean)
           .join("");
 
+        const metaParts = [esc(p.tier_label || "")];
+        if (req.min_vram_gb > 0) metaParts.push(`VRAM ~${esc(req.min_vram_gb)}G`);
+        if (req.min_ram_gb > 0) metaParts.push(`RAM ~${esc(req.min_ram_gb)}G`);
+        if (req.spill_gb > 0) metaParts.push(`Spill ~${esc(req.spill_gb)}G`);
+
         return `
           <div class="preset-card ${isRec ? "recommended" : ""} ${isSel ? "selected" : ""} ${c === "incompatible" ? "incompatible" : ""}">
             <div>
               <div class="card-header" style="margin-bottom: 4px;">
                 <strong style="font-size: 13px;">${esc(p.name)}</strong>
                 <div class="row-actions">
+                  ${p.installed ? '<span class="badge fits">Installed</span>' : ""}
                   ${p.colab_ready ? '<span class="badge colab">Colab</span>' : ""}
                   <span class="badge ${badgeCls}">${badgeText}</span>
                 </div>
               </div>
-              <div class="small muted" style="margin-bottom: 6px;">${esc(p.tier_label)} &bull; Min ${esc(req.min_vram_gb || 0)}G VRAM / ${esc(req.min_ram_gb || 0)}G RAM / ${esc(req.min_disk_gb || 0)}G Disk</div>
+              <div class="small muted" style="margin-bottom: 6px;">${metaParts.filter(Boolean).join(" &bull; ")}</div>
               <div class="small" style="margin-bottom: 8px; color: #c9d1d9;">${esc(p.summary)}</div>
               <div class="preset-flags">${pills}</div>
               <div class="small muted" style="margin-top: 8px;">${esc(p.compat_reason || "")}</div>
@@ -749,7 +790,8 @@
         if (sim.platform) params.set("simulate_platform", sim.platform);
       }
       const f = state.presetFilter || {};
-      if (f.compat && f.compat !== "all") params.set("compat", f.compat);
+      params.set("compat", f.compat || "usable");
+      params.set("best_per_family", f.bestPerFamily === false ? "0" : "1");
       if (f.family) params.set("family", f.family);
       if (f.colabOnly) params.set("colab_only", "1");
       if (f.search) params.set("q", f.search);
@@ -774,10 +816,14 @@
     chip.addEventListener("click", () => {
       $$("#hw-preset-compat-chips .chip").forEach((c) => c.classList.remove("active"));
       chip.classList.add("active");
-      state.presetFilter.compat = chip.dataset.pcompat || "all";
+      state.presetFilter.compat = chip.dataset.pcompat || "usable";
       refreshHardwarePresets();
     })
   );
+  $("#hw-preset-best-per-family")?.addEventListener("change", () => {
+    state.presetFilter.bestPerFamily = Boolean($("#hw-preset-best-per-family").checked);
+    refreshHardwarePresets();
+  });
   $("#hw-preset-colab-only")?.addEventListener("change", () => {
     state.presetFilter.colabOnly = Boolean($("#hw-preset-colab-only").checked);
     refreshHardwarePresets();

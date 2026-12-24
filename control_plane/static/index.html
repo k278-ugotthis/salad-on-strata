@@ -51,11 +51,11 @@
         <div class="row-actions" id="colab-banner-actions"></div>
       </div>
 
-      <!-- Auto Hardware Presets (List Preset by GPU VRAM & System RAM) -->
+      <!-- Auto Hardware Presets (Dynamically built from live Strata Catalog for all families) -->
       <div class="card" id="hw-preset-panel" style="margin-bottom: 16px;">
         <div class="card-header">
           <div>
-            <h3 class="card-title">Auto Setup — Hardware Preset Catalog (GPU VRAM &amp; System RAM)</h3>
+            <h3 class="card-title">Auto Setup — Dynamic Model Presets (All Strata Families)</h3>
             <div class="small muted" id="hw-preset-subtitle">Detecting GPU VRAM, RAM &amp; Disk...</div>
           </div>
           <div class="row-actions">
@@ -66,24 +66,21 @@
         </div>
         <div class="toolbar">
           <div class="chip-row" id="hw-preset-compat-chips">
-            <button class="chip active" data-pcompat="all">All</button>
+            <button class="chip active" data-pcompat="usable">Matches This GPU</button>
             <button class="chip" data-pcompat="recommended">Recommended</button>
-            <button class="chip" data-pcompat="compatible">Compatible</button>
-            <button class="chip" data-pcompat="usable">Usable (incl. Tight)</button>
-            <button class="chip" data-pcompat="tight">Tight / Spill</button>
+            <button class="chip" data-pcompat="compatible">Fits Cleanly</button>
+            <button class="chip" data-pcompat="slower">Slow / SSD Spill</button>
+            <button class="chip" data-pcompat="tight">Tight</button>
+            <button class="chip" data-pcompat="all">Show All</button>
           </div>
+          <label class="check small" title="Show only the top-ranked build per model family (uncheck to browse every quant)">
+            <input type="checkbox" id="hw-preset-best-per-family" checked> Best per family
+          </label>
           <label class="check small"><input type="checkbox" id="hw-preset-colab-only"> Colab Ready Only</label>
-          <select id="hw-preset-family-filter" style="width: auto; min-width: 150px;">
+          <select id="hw-preset-family-filter" style="width: auto; min-width: 190px;">
             <option value="">All families</option>
-            <option value="qwen4-35b-a3b">qwen4-35b-a3b</option>
-            <option value="inkling-2-mini">inkling-2-mini</option>
-            <option value="coder">coder</option>
-            <option value="qwen">qwen (Qwen3.8-Next)</option>
-            <option value="unsloth">unsloth (Qwen3.8 UD)</option>
-            <option value="hy4-flash">hy4-flash</option>
-            <option value="ling-3.2-air">ling-3.2-air</option>
           </select>
-          <input class="input" id="hw-preset-search" placeholder="Filter preset (t4, l4, a100, 5090, coding, loop, 256k...)" style="flex: 1; min-width: 210px;">
+          <input class="input" id="hw-preset-search" placeholder="Filter model or family (deepseek, nemochonk, glimmer, qwen4, inkling, coder...)" style="flex: 1; min-width: 210px;">
         </div>
         <div class="preset-grid" id="hw-preset-grid"></div>
       </div>
